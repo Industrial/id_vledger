@@ -1,42 +1,244 @@
 -- The command line, read without touching anything (pure).
 
-pub const USAGE : &str = "usage: vledger [NAME]\n       vledger --version | --help\n\n  Greets NAME (default: world). Replace this program with your tool."
+import crate::stats::{By, Filter}
+import crate::time::parse_ms
+
+pub const USAGE : &str = "usage: vledger report [--since DATE] [--until DATE] [--project P] [--session S] [--model M]\n                      [--tool T]... [--subagent yes|no] [--by tool|session|day|model] [--json] [--root DIR]\n       vledger compare --a FILTER --b FILTER [--tool T]... [--band PCT] [--min N] [--json] [--root DIR]\n       vledger --version | --help\n\n  Tool calls in Claude Code transcripts (DIR, default ~/.claude/projects, subagents included):\n  count, p50/p90/total of seconds and tokens. Metrics only: no message text is ever printed.\n  DATE: YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS], UTC; since is inclusive, until exclusive.\n  FILTER: key=value[,key=value...], keys since, until, project, session, model, tool (repeatable), subagent.\n  compare: B against A on medians; within PCT (default 10) percent is same, fewer than N\n  (default 10) samples a side is unknown. Exits 1 when a verdict is worse."
+
+@derive Debug Clone PartialEq Eq
+pub data Options
+  pub root   (Option String)
+  pub filter Filter
+  pub by     By
+  pub json   bool
+
+@derive Debug Clone PartialEq Eq
+pub data Cohorts
+  pub root (Option String)
+  pub a    Filter
+  pub b    Filter
+  pub band u64
+  pub min  u64
+  pub json bool
 
 @derive Debug Clone PartialEq Eq
 pub data Command
-  = Greet String
+  = Report Options
+  | Compare Cohorts
   | Help
   | Version
+
+date : &str -> &str -> Result i64 String
+date key value = (parse_ms value).ok_or ("{key}: not a date: {value}")
+
+yes_no : &str -> &str -> Result bool String
+yes_no key value =
+  | value == "yes" = Ok true
+  | value == "no"  = Ok false
+  | _              = Err "{key}: yes or no, not {value}"
+
+-- One `key=value` of a filter, or of a report option.
+set : &mut Filter -> &str -> &str -> Result () String
+set f key value =
+  | key == "since"    = f.since := Some ((date key value)?)
+  | key == "until"    = f.until := Some ((date key value)?)
+  | key == "project"  = f.project := Some (value.to_string ())
+  | key == "session"  = f.session := Some (value.to_string ())
+  | key == "model"    = f.model := Some (value.to_string ())
+  | key == "tool"     = f.tools.push (value.to_string ())
+  | key == "subagent" = f.subagent := Some ((yes_no key value)?)
+  | _                 = return Err "no filter key named {key}"
+  Ok ()
+
+-- `key=value[,key=value...]`.
+pub filter_of : &str -> Result Filter String
+filter_of text =
+  mut f = Filter::default ()
+  mut it = (text.split ',').filter (\p -> !p.is_empty ())
+  loop
+    Some part = it.next () else break
+    Some (key, value) = part.split_once '=' else return Err "not key=value: {part}"
+    (set (&mut f) key value)?
+  Ok f
+
+by_of : &str -> Result By String
+by_of name =
+  | name == "tool"    = Ok By::Tool
+  | name == "session" = Ok By::Session
+  | name == "day"     = Ok By::Day
+  | name == "model"   = Ok By::Model
+  | _                 = Err "--by: tool, session, day or model, not {name}"
+
+number : &str -> &str -> Result u64 String
+number key value = (value.parse () : Result u64 std::num::ParseIntError).map_err (\_ -> "{key}: not a number: {value}")
+
+-- The value after an option, if there is one.
+value_of : &[String] -> usize -> &str -> Result String String
+value_of args i name = ((args.get (i + 1)).cloned ()).ok_or ("{name} needs a value")
+
+report_args : &[String] -> Result Command String
+report_args args =
+  mut o = Options {
+    root = None,
+    filter = Filter::default (),
+    by = By::Tool,
+    json = false,
+  }
+  mut i = 0 : usize
+  loop
+    | i >= args.len () =
+      break
+    a = args[i].as_str ()
+    | a == "--json" =
+      o.json := true
+      i += 1
+    | _             =
+      v = (value_of args i a)?
+      | a == "--root"         = o.root := Some v
+      | a == "--by"           = o.by := (by_of (&v))?
+      | a.starts_with "--"    = ((set (&mut o.filter) (&a[2..a.len ()]) (&v)).map_err (\e -> option_error a e))?
+      | _                     = return Err "unexpected argument: {a}"
+      i += 2
+  Ok $ Command::Report o
+
+option_error : &str -> String -> String
+option_error option why =
+  | why.starts_with "no filter key" = "no option named {option}"
+  | _                               = why
+
+compare_args : &[String] -> Result Command String
+compare_args args =
+  mut c = Cohorts {
+    root = None,
+    a = Filter::default (),
+    b = Filter::default (),
+    band = 10,
+    min = 10,
+    json = false,
+  }
+  mut tools = Vec::new () : Vec String
+  mut have  = (false, false)
+  mut i = 0 : usize
+  loop
+    | i >= args.len () =
+      break
+    a = args[i].as_str ()
+    | a == "--json" =
+      c.json := true
+      i += 1
+    | _             =
+      v = (value_of args i a)?
+      | a == "--root" = c.root := Some v
+      | a == "--a"    =
+        c.a := (filter_of (&v))?
+        have.0 := true
+      | a == "--b"    =
+        c.b := (filter_of (&v))?
+        have.1 := true
+      | a == "--tool" = tools.push v
+      | a == "--band" = c.band := (number a (&v))?
+      | a == "--min"  = c.min := (number a (&v))?
+      | _             = return Err "no option named {a}"
+      i += 2
+  | !have.0 || !have.1 = Err ("compare needs --a FILTER and --b FILTER".to_string ())
+  | _                  =
+    c.a.tools.extend (tools.iter ().cloned ())
+    c.b.tools.extend (tools.iter ().cloned ())
+    Ok $ Command::Compare c
 
 -- The arguments after the program's name.
 pub parse_args : &[String] -> Result Command String
 parse_args args =
   first = (args.first ()).map_or "" (\a -> a.as_str ())
-  | args.len () > 1                    = Err "one NAME at most, not {args.len ()} arguments"
-  | first == "--help" || first == "-h" = Ok Command::Help
-  | first == "--version"               = Ok Command::Version
-  | first.starts_with '-'              = Err "no option named {first}"
-  | first.is_empty ()                  = Ok (Command::Greet ("world".to_string ()))
-  | _                                  = Ok (Command::Greet (first.to_string ()))
-
--- What `Greet` prints.
-pub greeting : &str -> String
-greeting name = "hello, {name}\n"
+  rest  = (args.get (1..args.len ())).unwrap_or (&[])
+  | first == "--help" || first == "-h" || first == "help" = Ok Command::Help
+  | first == "--version"                                 = Ok Command::Version
+  | first == "report"                                    = report_args rest
+  | first == "compare"                                   = compare_args rest
+  | first.is_empty ()                                    = Err ("report or compare?".to_string ())
+  | _                                                    = Err "no command named {first}"
 
 @cfg test
 words : &[&str] -> Vec String
 words xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
-test "a name, or the world"
-  assert_eq! \-> parse_args (&[]) \-> Ok (Command::Greet ("world".to_string ()))
-  assert_eq! \-> parse_args (&words (&["ada"])) \-> Ok (Command::Greet ("ada".to_string ()))
-  assert_eq! \-> greeting "ada" \-> "hello, ada\n"
+test "report options"
+  got = parse_args (&words (&["report", "--since", "2026-12-16", "--until", "2026-12-30T12:00", "--project", "dotfiles", "--session", "ab", "--model", "opus", "--tool", "Read", "--tool", "Edit", "--subagent", "no", "--by", "day", "--json", "--root", "/r"]))
+  want = Filter {
+    since = Some 1797379200000,
+    until = Some 1798632000000,
+    project = Some ("dotfiles".to_string ()),
+    session = Some ("ab".to_string ()),
+    model = Some ("opus".to_string ()),
+    tools = words (&["Read", "Edit"]),
+    subagent = Some false,
+  }
+  assert_eq! \-> got \-> Ok (Command::Report (Options {
+    root = Some ("/r".to_string ()),
+    filter = want,
+    by = By::Day,
+    json = true,
+  }))
+  plain = parse_args (&words (&["report"]))
+  assert_eq! \-> plain \-> Ok (Command::Report (Options {
+    root = None,
+    filter = Filter::default (),
+    by = By::Tool,
+    json = false,
+  }))
+  mut it = [("session", By::Session), ("model", By::Model), ("tool", By::Tool)].iter ()
+  loop
+    Some (name, by) = it.next () else break
+    | parse_args (&words (&["report", "--by", name])) is Ok (Command::Report o) = assert_eq! \-> o.by \-> *by
+    | _                                                                       = panic! \-> "--by {name}"
+
+test "compare options and filters"
+  got = parse_args (&words (&["compare", "--a", "until=2026-12-01,tool=Read", "--b", "since=2026-12-01,subagent=yes,,", "--tool", "Grep", "--band", "5", "--min", "3", "--json"]))
+  mut a = Filter::default ()
+  a.until := Some 1796083200000
+  a.tools := words (&["Read", "Grep"])
+  mut b = Filter::default ()
+  b.since := Some 1796083200000
+  b.subagent := Some true
+  b.tools := words (&["Grep"])
+  assert_eq! \-> got \-> Ok (Command::Compare (Cohorts {
+    root = None,
+    a,
+    b,
+    band = 5,
+    min = 3,
+    json = true,
+  }))
+  r = parse_args (&words (&["compare", "--a", "", "--b", "project=x", "--root", "/r"]))
+  | r is Ok (Command::Compare c) =
+    assert_eq! \-> c.root \-> Some ("/r".to_string ())
+    assert_eq! \-> c.band \-> 10
+    assert_eq! \-> c.b.project \-> Some ("x".to_string ())
+  | _                            = panic! \-> "{r:?}"
 
 test "help and version"
   assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
+  assert_eq! \-> parse_args (&words (&["help"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["--version"])) \-> Ok Command::Version
 
 test "what is refused, and why"
-  assert_eq! \-> parse_args (&words (&["--loud"])) \-> Err ("no option named --loud".to_string ())
-  assert_eq! \-> parse_args (&words (&["a", "b"])) \-> Err ("one NAME at most, not 2 arguments".to_string ())
+  cases = [
+    (["frob"].to_vec (), "no command named frob"),
+    ([].to_vec (), "report or compare?"),
+    (["report", "--loud", "x"].to_vec (), "no option named --loud"),
+    (["report", "--since"].to_vec (), "--since needs a value"),
+    (["report", "--since", "yesterday"].to_vec (), "since: not a date: yesterday"),
+    (["report", "--by", "week"].to_vec (), "--by: tool, session, day or model, not week"),
+    (["report", "--subagent", "maybe"].to_vec (), "subagent: yes or no, not maybe"),
+    (["report", "stray", "x"].to_vec (), "unexpected argument: stray"),
+    (["compare", "--a", "tool=Read"].to_vec (), "compare needs --a FILTER and --b FILTER"),
+    (["compare", "--a", "tool"].to_vec (), "not key=value: tool"),
+    (["compare", "--a", "colour=red"].to_vec (), "no filter key named colour"),
+    (["compare", "--band", "ten"].to_vec (), "--band: not a number: ten"),
+    (["compare", "--loud", "x"].to_vec (), "no option named --loud"),
+  ]
+  mut it = cases.iter ()
+  loop
+    Some (args, why) = it.next () else break
+    assert_eq! \-> parse_args (&words (args)) \-> Err (why.to_string ())

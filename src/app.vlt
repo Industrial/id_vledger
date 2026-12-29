@@ -1,16 +1,20 @@
 -- The program over the capabilities in `ports.vlt`. Every decision is a plain
--- function (`outcome`); the effects only print and set the exit status, so the
--- tests below run the whole program on in-memory capabilities.
+-- function (`answer`, `outcome`); the effects list and read the transcripts (in
+-- parallel, one fiber a file), print and set the exit status, so the tests
+-- below run the whole program on in-memory capabilities.
 
-import id_effect::{Effect, Need, Never, need}
+import id_effect::{Concurrency, Effect, Need, Never, for_each_par, need, succeed}
 
-import crate::cli::{Command, USAGE, greeting, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout}
+import crate::cli::{Command, USAGE, parse_args}
+import crate::ports::{AppEnv, Exit, Stderr, Stdout, Store}
+import crate::render::{compare_json, compare_text, report_json, report_text}
+import crate::stats::{Corpus, compare, corpus, report, worse}
+import crate::transcript::{Parsed, Source, parse}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
--- What to print on stdout and stderr, and the exit status: 0, or 2 for a bad
--- command line.
+-- What to print on stdout and stderr, and the exit status: 0; 1 for a worse
+-- verdict or transcripts that cannot be listed; 2 for a bad command line.
 @derive Debug Clone PartialEq Eq
 pub data Outcome
   pub output String
@@ -24,22 +28,79 @@ done output = Outcome {
   code = 0,
 }
 
-answer : Command -> Outcome
-answer command =
-  | command is Command::Greet name = done $ greeting (&name)
-  | command is Command::Help       = done "{USAGE}\n"
-  | command is Command::Version    = done "vledger {VERSION}\n"
+failed : String -> u8 -> Outcome
+failed error code = Outcome {
+  output = String::new (),
+  error,
+  code,
+}
 
--- The arguments (the program's name left out) to what the program does.
-pub outcome : &[String] -> Outcome
+-- What a command that reads transcripts answers, given what was read.
+pub answer : &Command -> Result Corpus String -> Outcome
+answer command loaded =
+  | loaded is Err why = failed "vledger: {why}\n" 1
+  | loaded is Ok all  =
+    | command is Command::Report o  =
+      r = report (&all) (&o.filter) o.by
+      | o.json = done $ report_json (&r)
+      | _      = done $ report_text (&r)
+    | command is Command::Compare c =
+      cmp  = compare (&all) (&c.a) (&c.b) c.band c.min
+      text =
+        | c.json = compare_json (&cmp)
+        | _      = compare_text (&cmp)
+      code =
+        | worse (&cmp) = 1
+        | _            = 0
+      Outcome {
+        output = text,
+        error = String::new (),
+        code,
+      }
+    | _                             = done $ String::new ()
+
+-- The commands that need no transcripts, answered at once; None for the rest.
+pub outcome : &[String] -> Result Command Outcome
 outcome args =
   parsed = parse_args args
-  | parsed is Ok command = answer command
-  | parsed is Err why    = Outcome {
-    output = String::new (),
-    error = "vledger: {why}\n{USAGE}\n",
-    code = 2,
-  }
+  | parsed is Err why                  = Err $ failed "vledger: {why}\n{USAGE}\n" 2
+  | parsed is Ok (Command::Help)       = Err $ done "{USAGE}\n"
+  | parsed is Ok (Command::Version)    = Err $ done "vledger {VERSION}\n"
+  | parsed is Ok command               = Ok command
+
+-- The root to read, and the earliest time any call can count from (files not
+-- written since then are not read at all).
+pub scope : &Command -> String -> (String, Option i64)
+scope command home =
+  | command is Command::Report o  = (o.root.clone ().unwrap_or home, o.filter.since)
+  | command is Command::Compare c =
+    since =
+      | c.a.since is Some a && c.b.since is Some b = Some (a.min b)
+      | _                                         = None
+    (c.root.clone ().unwrap_or home, since)
+  | _                             = (home, None)
+
+-- The files worth reading: written at or after `since`.
+pub wanted : Vec Source -> Option i64 -> Vec Source
+wanted sources since = (sources.into_iter ().filter (\s -> since.is_none_or (\t -> s.modified >= t))).collect ()
+
+one : Store -> Source -> Effect (Option Parsed) Never
+one store source =
+  path = source.path.clone ()
+  (store.inner.read path).map (move \text -> text.map (\t -> parse (&source) (&t)))
+
+gathered : Store -> Option i64 -> usize -> Result (Vec Source) String -> Effect (Result Corpus String) Never
+gathered store since workers listed =
+  | listed is Ok sources = (for_each_par (wanted sources since) (move \s -> one (store.clone ()) s) (Concurrency::Bounded workers)).map (\files -> Ok (corpus files))
+  | listed is Err why    = succeed (Err why)
+
+-- Every transcript under `root`, read `workers` at a time.
+load : String -> Option i64 -> usize -> Effect (Result Corpus String) Never AppEnv
+load root since workers =
+  st : Need Store = need ()
+  st.flat_map (move \s ->
+    store = (*s).clone ()
+    ((store.inner.list root).flat_map (move \listed -> gathered store since workers listed)).any_env ())
 
 say : String -> Effect () Never AppEnv
 say text =
@@ -57,15 +118,24 @@ exit_with code =
   exit.flat_map (move \x -> (x.inner.exit code).any_env ())
 
 -- Print, then set the status.
-pub program : Vec String -> Effect () Never AppEnv
-program args =
-  o = outcome (&args)
+finish : Outcome -> Effect () Never AppEnv
+finish o =
   code  = o.code
   error = o.error
   ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
 
+-- The program: `args` without the program's name, `home` the default root,
+-- `workers` how many files are read at once.
+pub program : Vec String -> String -> usize -> Effect () Never AppEnv
+program args home workers =
+  first = outcome (&args)
+  | first is Err now    = finish now
+  | first is Ok command =
+    (root, since) = scope (&command) home
+    (load root since workers).flat_map (move \loaded -> finish (answer (&command) loaded))
+
 -- In-memory capabilities: printers and an exit status that record what they
--- were given.
+-- were given, and transcripts from the fixtures.
 
 @cfg test
 import std::sync::{Arc, Mutex, PoisonError}
@@ -74,7 +144,10 @@ import std::sync::{Arc, Mutex, PoisonError}
 import id_effect::{Layer, run_test, sync}
 
 @cfg test
-import crate::ports::{Exiting, Printer, env}
+import crate::ports::{Exiting, Printer, Transcripts, env}
+
+@cfg test
+import crate::transcript::fixture_text
 
 @cfg test
 data Recorder
@@ -96,14 +169,50 @@ instance Exiting StatusRecorder
   exit : &Self -> u8 -> Effect () Never
   exit it code =
     kept = Arc::clone $ &it.code
-    sync $ move \-> store (&kept) code
+    sync $ move \-> store_code (&kept) code
 
 @cfg test
-store : &Mutex (Option u8) -> u8 -> ()
-store cell code =
+store_code : &Mutex (Option u8) -> u8 -> ()
+store_code cell code =
   mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
   *held := Some code
   ()
+
+-- Files by path; a file with no text cannot be read. Only `/mem` can be listed.
+@cfg test
+data Memory
+  files (Vec (Source, Option String))
+
+@cfg test
+instance Transcripts Memory
+  list : &Self -> String -> Effect (Result (Vec Source) String) Never
+  list it root =
+    listed =
+      | root == "/mem" = Ok $ (it.files.iter ().map (\f -> f.0.clone ())).collect ()
+      | _              = Err "cannot list {root}: no such directory"
+    succeed listed
+  read : &Self -> String -> Effect (Option String) Never
+  read it path = succeed $ ((it.files.iter ().find (\f -> f.0.path == path)).and_then (\f -> f.1.clone ()))
+
+@cfg test
+source : &str -> &str -> bool -> i64 -> Source
+source path project subagent modified = Source {
+  path = path.to_string (),
+  project = project.to_string (),
+  subagent,
+  modified,
+}
+
+-- The fixtures (tests/fixtures/projects), plus one file that cannot be read.
+@cfg test
+fixtures : Vec (Source, Option String)
+fixtures =
+  [
+    (source "-p-alpha/S1.jsonl" "-p-alpha" false 1797760808000, Some (fixture_text "-p-alpha/S1.jsonl")),
+    (source "-p-alpha/S1/subagents/agent-x.jsonl" "-p-alpha" true 1797843600000, Some (fixture_text "-p-alpha/S1/subagents/agent-x.jsonl")),
+    (source "-p-beta/S2.jsonl" "-p-beta" false 1797926402000, Some (fixture_text "-p-beta/S2.jsonl")),
+    (source "-p-beta/gone.jsonl" "-p-beta" false 1797926402000, None),
+  ].to_vec ()
 
 -- What a run printed and the status it set.
 @derive Debug Clone PartialEq Eq
@@ -134,23 +243,22 @@ ran args =
       code = Arc::clone $ &code,
     }),
   }
-  layer = Layer::succeed $ env printed warned status
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ())).provide_layer layer
+  files = Store {
+    inner = Arc::new (Memory {
+      files = fixtures (),
+    }),
+  }
+  layer = Layer::succeed $ env printed warned status files
+  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ()) ("/mem".to_string ()) 2).provide_layer layer
   Ran {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     code = *(code.lock ().unwrap_or_else PoisonError::into_inner),
   }
 
-test "a greeting on stdout, exit 0"
-  r = ran (&["ada"])
-  assert_eq! \-> r.out \-> "hello, ada\n"
-  assert_eq! \-> r.err \-> ""
-  assert_eq! \-> r.code \-> Some 0
-
 test "help and version print and exit 0"
   help = ran (&["--help"])
-  assert! \-> help.out.starts_with "usage: vledger" \-> "{help.out}"
+  assert! \-> help.out.starts_with "usage: vledger report" \-> "{help.out}"
   assert_eq! \-> help.code \-> Some 0
   version = ran (&["--version"])
   assert_eq! \-> version.out \-> format! \-> "vledger {VERSION}\n"
@@ -158,5 +266,58 @@ test "help and version print and exit 0"
 test "a bad command line exits 2 with the usage on stderr"
   r = ran (&["--loud"])
   assert_eq! \-> r.out \-> ""
-  assert! \-> r.err.starts_with "vledger: no option named --loud\nusage:" \-> "{r.err}"
+  assert! \-> r.err.starts_with "vledger: no command named --loud\nusage:" \-> "{r.err}"
   assert_eq! \-> r.code \-> Some 2
+
+test "a root that cannot be listed exits 1"
+  r = ran (&["report", "--root", "/nowhere"])
+  assert_eq! \-> r.out \-> ""
+  assert_eq! \-> r.err \-> "vledger: cannot list /nowhere: no such directory\n"
+  assert_eq! \-> r.code \-> Some 1
+
+test "report: the fixtures, exactly"
+  r = ran (&["report"])
+  want = "vledger: 5 calls in 2 sessions, 2026-12-20..2026-12-22 UTC, by tool. s: seconds tool_use to tool_result; tok: tokens per call, estimated (its share of the turn's output + its result's share of the next prompt's growth).\ntool             calls  fail  open     s_p50     s_p90     s_total  tok_p50  tok_p90   tok_total\nRead                 3     0     0     1.000     1.000       2.500       30       65         121\nBash                 1     1     0     3.000     3.000       3.000       82       82          82\nmcp__vctx__read      1     0     1     0.000     0.000       0.000        8        8           8\n(all)                5     1     1     1.000     3.000       5.500       30       82         211\nusage, exact, 4 turns: input 116, cache_read 2150, cache_creation 90, output 82\nfiles 4 (1 unreadable), bad lines 1, repeated calls dropped 1, result tokens from bytes/4 1\n"
+  assert_eq! \-> r.out \-> want
+  assert_eq! \-> r.err \-> ""
+  assert_eq! \-> r.code \-> Some 0
+
+test "report: filtered, grouped by session, as JSON"
+  r = ran (&["report", "--project", "alpha", "--by", "session", "--json"])
+  v = (serde_json::from_str (&r.out) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> v["vledger"] \-> 1
+  assert_eq! \-> v["kind"] \-> "report"
+  assert_eq! \-> v["by"] \-> "session"
+  assert_eq! \-> v["total"]["calls"] \-> 4
+  assert_eq! \-> v["groups"][0]["key"] \-> "S1"
+  assert_eq! \-> v["groups"][0]["tokens"]["total"] \-> 181
+  assert_eq! \-> v["groups"][0]["call_tokens"]["total"] \-> 73
+  assert_eq! \-> v["groups"][0]["result_tokens"]["total"] \-> 108
+  assert_eq! \-> v["usage"]["output"] \-> 78
+  assert_eq! \-> v["first_ms"] \-> 1797760801000_i64
+  keys = ((v.as_object ().expect "object").keys ().cloned ()).collect () : Vec String
+  assert_eq! \-> keys.join "," \-> "vledger,kind,by,sessions,first_ms,last_ms,files,unreadable,bad_lines,repeated,turns,usage,total,groups"
+
+test "report: since skips old files unread; nothing left is no calls"
+  r = ran (&["report", "--since", "2026-12-22", "--json"])
+  v = (serde_json::from_str (&r.out) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> (v["files"].as_u64 (), v["unreadable"].as_u64 (), v["total"]["calls"].as_u64 ()) \-> (Some 2, Some 1, Some 1)
+  none = ran (&["report", "--tool", "Nope"])
+  assert! \-> none.out.starts_with "vledger: 0 calls in 0 sessions, no calls, by tool." \-> "{none.out}"
+
+test "compare: a worse candidate exits 1"
+  r = ran (&["compare", "--a", "tool=Read", "--b", "tool=Bash", "--min", "1"])
+  want = "vledger compare: A is the baseline, B the candidate; verdicts on medians, within 10% either way is same, fewer than 1 samples on a side is unknown.\ncohort   calls  fail  open     s_p50     s_p90     s_total  tok_p50  tok_p90   tok_total\nA            3     0     0     1.000     1.000       2.500       30       65         121\nB            1     1     0     3.000     3.000       3.000       82       82          82\nmeasure        A_p50        B_p50     delta  verdict\ntokens            30           82   +173.3%  worse\nseconds        1.000        3.000   +200.0%  worse\n"
+  assert_eq! \-> r.out \-> want
+  assert_eq! \-> r.code \-> Some 1
+
+test "compare: the reverse is better, too few is unknown, as JSON"
+  r = ran (&["compare", "--a", "tool=Bash", "--b", "tool=Read", "--min", "1", "--json"])
+  v = (serde_json::from_str (&r.out) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> (v["kind"].as_str (), v["tokens"]["verdict"].as_str (), v["time"]["verdict"].as_str ()) \-> (Some "compare", Some "better", Some "better")
+  assert_eq! \-> v["tokens"]["delta_pct"] \-> serde_json::Value::from (-63.4)
+  assert_eq! \-> r.code \-> Some 0
+  few = ran (&["compare", "--a", "since=2026-12-20", "--b", "since=2026-12-21", "--json"])
+  w = (serde_json::from_str (&few.out) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> (w["tokens"]["verdict"].as_str (), w["min"].as_u64 (), w["band_pct"].as_u64 ()) \-> (Some "unknown", Some 10, Some 10)
+  assert_eq! \-> few.code \-> Some 0

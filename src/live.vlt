@@ -1,19 +1,23 @@
--- The real capabilities: stdout, stderr and the exit status. Plus the program
--- edge: one layer that provides them, and `start`, which runs the program and
--- returns the status it set.
+-- The real capabilities: stdout, stderr, the exit status and the transcript
+-- files (read-only). Plus the program edge: one layer that provides them, and
+-- `start`, which runs the program and returns the status it set.
 --
 -- This is the only file that touches the machine. Its tests run against the
--- real machine; the program is tested on in-memory capabilities in `app.vlt`.
+-- real machine (a scratch directory); the program is tested on in-memory
+-- capabilities in `app.vlt`.
 
 import std::io::Write
+import std::path::Path
 import std::process::ExitCode
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
+import std::time::UNIX_EPOCH
 
 import id_effect::{Effect, Layer, Never, sync}
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, env}
+import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, Store, Transcripts, env}
+import crate::transcript::Source
 
 -- A program that dies (a panic) never sets a status: it exits with this.
 pub const DIED : u8 = 101
@@ -48,6 +52,63 @@ instance Exiting LiveExit
     kept = Arc::clone $ &it.code
     sync $ move \-> kept.store code Ordering::SeqCst
 
+-- The transcript files on disk.
+data Disk = Disk
+
+instance Transcripts Disk
+  list : &Self -> String -> Effect (Result (Vec Source) String) Never
+  list it root = sync $ move \-> listed (&root)
+  read : &Self -> String -> Effect (Option String) Never
+  read it path = sync $ move \-> ((std::fs::read (&path)).ok ()).map (\b -> (String::from_utf8_lossy (&b)).into_owned ())
+
+-- A path's modification time in milliseconds (0 when unknown).
+modified_ms : &Path -> i64
+modified_ms path =
+  since = ((std::fs::metadata path).and_then (\m -> m.modified ())).ok ().and_then (\t -> (t.duration_since UNIX_EPOCH).ok ())
+  since.map_or 0 (\d -> (i64::try_from (d.as_millis ())).unwrap_or i64::MAX)
+
+-- The entries of a directory, sorted (none when it cannot be read).
+entries : &Path -> Vec (std::path::PathBuf)
+entries dir =
+  mut out = ((std::fs::read_dir dir).map (\rd -> ((rd.filter_map (\e -> e.ok ())).map (\e -> e.path ())).collect ())).unwrap_or_default () : Vec (std::path::PathBuf)
+  out.sort ()
+  out
+
+jsonl : &Path -> bool
+jsonl p = p.is_file () && p.extension ().is_some_and (\x -> x == "jsonl")
+
+-- Each project's `*.jsonl` and its sessions' `subagents/*.jsonl`, sorted by path.
+listed : &str -> Result (Vec Source) String
+listed root =
+  top = Path::new root
+  | !top.is_dir () = Err "cannot list {root}: not a directory"
+  | _              =
+    mut out = Vec::new () : Vec Source
+    mut projects = (entries top).into_iter ()
+    loop
+      Some dir = projects.next () else break
+      project = ((dir.file_name ()).map (\n -> n.to_string_lossy ().into_owned ())).unwrap_or_default ()
+      mut files = (entries (&dir)).into_iter ()
+      loop
+        Some f = files.next () else break
+        | jsonl (&f)    = out.push $ source_of (&f) (&project) false
+        | f.is_dir ()   =
+          mut subs = (entries (&f.join "subagents")).into_iter ()
+          loop
+            Some s = subs.next () else break
+            | jsonl (&s) = out.push $ source_of (&s) (&project) true
+          ()
+    out.sort_by (\a b -> a.path.cmp (&b.path))
+    Ok out
+
+source_of : &Path -> &str -> bool -> Source
+source_of path project subagent = Source {
+  path = path.to_string_lossy ().into_owned (),
+  project = project.to_string (),
+  subagent,
+  modified = modified_ms path,
+}
+
 -- The live environment, its status kept in `code`.
 pub layer : Arc AtomicU8 -> Layer AppEnv Never
 layer code = Layer::succeed $ env (Stdout {
@@ -58,14 +119,24 @@ layer code = Layer::succeed $ env (Stdout {
   inner = Arc::new (LiveExit {
     code,
   }),
+}) (Store {
+  inner = Arc::new Disk,
 })
+
+-- Where Claude Code keeps transcripts: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects.
+pub default_root : Option String -> Option String -> String
+default_root config home =
+  | config.as_ref ().is_some_and (\c -> !c.is_empty ()) = "{config.unwrap_or_default ()}/projects"
+  | _                                                  = "{home.unwrap_or_default ()}/.claude/projects"
 
 -- The program, on the live environment, with this process's arguments.
 pub start : ExitCode
 start =
-  code = Arc::new $ AtomicU8::new DIED
-  args = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
-  _ran = ((program (args.collect ())).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  code    = Arc::new $ AtomicU8::new DIED
+  args    = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
+  root    = default_root ((std::env::var "CLAUDE_CONFIG_DIR").ok ()) ((std::env::var "HOME").ok ())
+  workers = ((std::thread::available_parallelism ()).map (\n -> n.get ())).unwrap_or 4
+  _ran    = ((program (args.collect ()) root workers).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
 test "the live capabilities print and keep the status"
@@ -80,3 +151,34 @@ test "the live capabilities print and keep the status"
   set = (kept.exit 3).block_on ()
   assert! \-> matches!(set, id_effect::Exit::Success(()))
   assert_eq! \-> code.load Ordering::SeqCst \-> 3
+
+test "the disk lists projects and subagents, sorted, and reads files"
+  root = (std::env::temp_dir ()).join "vledger-live-{std::process::id ()}"
+  (std::fs::remove_dir_all (&root)).ok ()
+  (std::fs::create_dir_all (root.join "-b/s2/subagents")).ok ()
+  (std::fs::create_dir_all (root.join "-a")).ok ()
+  (std::fs::write (root.join "-b/s2.jsonl") "x\n").ok ()
+  (std::fs::write (root.join "-b/s2/subagents/agent-1.jsonl") "y\n").ok ()
+  (std::fs::write (root.join "-b/s2/subagents/notes.txt") "z\n").ok ()
+  (std::fs::write (root.join "-a/s1.jsonl") "w\n").ok ()
+  (std::fs::write (root.join "stray.jsonl") "v\n").ok ()
+  top = root.to_string_lossy ().into_owned ()
+  got = (Disk.list (top.clone ())).block_on ()
+  | got is id_effect::Exit::Success (Ok files) =
+    names = (files.iter ().map (\f -> (((f.path.strip_prefix (top.as_str ())).unwrap_or "?").to_string (), f.project.clone (), f.subagent))).collect () : Vec (String, String, bool)
+    assert_eq! \-> names \-> [("/-a/s1.jsonl".to_string (), "-a".to_string (), false), ("/-b/s2.jsonl".to_string (), "-b".to_string (), false), ("/-b/s2/subagents/agent-1.jsonl".to_string (), "-b".to_string (), true)].to_vec ()
+    assert! \-> files.iter ().all (\f -> f.modified > 0)
+    text = (Disk.read (files[0].path.clone ())).block_on ()
+    assert! \-> matches!(text, id_effect::Exit::Success(Some(ref t)) if t == "w\n")
+  | _                                          = panic! \-> "{got:?}"
+  gone = (Disk.read (format! \-> "{top}/nothing.jsonl")).block_on ()
+  assert! \-> matches!(gone, id_effect::Exit::Success(None))
+  bad = (Disk.list (format! \-> "{top}/-a/s1.jsonl")).block_on ()
+  assert! \-> matches!(bad, id_effect::Exit::Success(Err(_)))
+  assert_eq! \-> modified_ms (&root.join "nothing") \-> 0
+  (std::fs::remove_dir_all (&root)).ok ()
+
+test "the default root"
+  assert_eq! \-> default_root (Some ("/c".to_string ())) (Some ("/h".to_string ())) \-> "/c/projects"
+  assert_eq! \-> default_root (Some (String::new ())) (Some ("/h".to_string ())) \-> "/h/.claude/projects"
+  assert_eq! \-> default_root None (Some ("/h".to_string ())) \-> "/h/.claude/projects"

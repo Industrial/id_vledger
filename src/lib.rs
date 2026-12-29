@@ -12,6 +12,7 @@
 #![allow(
     clippy::collapsible_if,
     clippy::collapsible_else_if,
+    clippy::field_reassign_with_default,
     clippy::needless_borrow,
     clippy::needless_borrows_for_generic_args,
     clippy::needless_return,
@@ -31,4 +32,4 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(cli, ports, app, live);
+voltaic!(time, transcript, stats, render, cli, ports, app, live);

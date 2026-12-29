@@ -7,6 +7,8 @@ import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
 
+import crate::transcript::Source
+
 -- Where text goes.
 pub class Printer
   print : &Self -> String -> Effect () Never
@@ -14,6 +16,13 @@ pub class Printer
 -- The status the program exits with.
 pub class Exiting
   exit : &Self -> u8 -> Effect () Never
+
+-- The transcripts, read-only: the files under a root (each project's
+-- `*.jsonl`, and its sessions' `subagents/*.jsonl`), sorted by path, or why the
+-- root cannot be listed; and one file's text (None: it cannot be read).
+pub class Transcripts
+  list : &Self -> String -> Effect (Result (Vec Source) String) Never
+  read : &Self -> String -> Effect (Option String) Never
 
 @derive Clone
 pub newtype Stdout = Stdout
@@ -27,7 +36,11 @@ pub newtype Stderr = Stderr
 pub newtype Exit = Exit
   pub inner (Arc (dyn Exiting + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit)
+@derive Clone
+pub newtype Store = Store
+  pub inner (Arc (dyn Transcripts + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> AppEnv
-env out err exit = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) HNil))
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Store)
+
+pub env : Stdout -> Stderr -> Exit -> Store -> AppEnv
+env out err exit store = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new store) HNil)))
