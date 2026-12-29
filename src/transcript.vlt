@@ -1,0 +1,392 @@
+-- One Claude Code transcript (JSON lines) to its tool calls (pure). Only
+-- metrics come out: names, ids, times, sizes and token counts, never text.
+--
+-- What a transcript holds, as far as vledger reads it:
+--   - `assistant` lines, one content block each (text, thinking or tool_use);
+--     the blocks of one API response share `message.id`, `message.model` and
+--     `message.usage` (the same usage on every line of that response);
+--   - `user` lines whose content holds `tool_result` blocks, each naming the
+--     `tool_use_id` it answers;
+--   - many other line types (api-request-blob, attachment, system, …), skipped.
+--
+-- Token figures. A turn is one API response, and its usage is exact. Per call
+-- two figures are estimates, and are labelled so everywhere they are shown:
+--   - call tokens: the turn's output tokens, shared out over the turn's blocks
+--     by their size in bytes (the tool_use's input and name, a text, a thinking);
+--   - result tokens: the growth of the prompt from the turn before the result
+--     to the turn after it (input + cache read + cache creation, less the
+--     earlier turn's output), shared out over the results in that gap by their
+--     size. When there is no turn after, or the prompt did not grow (a
+--     compaction), the result counts bytes / 4 instead, and `from_bytes` says so.
+
+import std::collections::HashMap
+
+import serde_json::Value
+
+import crate::time::parse_ms
+
+-- A transcript file, as the store lists it.
+@derive Debug Clone PartialEq Eq
+pub data Source
+  pub path     String
+  pub project  String
+  pub subagent bool
+  pub modified i64
+
+-- The exact usage of one API response.
+@derive Debug Clone Default PartialEq Eq
+pub data Usage
+  pub input          u64
+  pub cache_read     u64
+  pub cache_creation u64
+  pub output         u64
+
+-- One API response: its id and usage.
+@derive Debug Clone PartialEq Eq
+pub data Turn
+  pub id    String
+  pub usage Usage
+
+-- One tool call, tool_use to tool_result.
+@derive Debug Clone PartialEq Eq
+pub data Call
+  pub id            String
+  pub tool          String
+  pub session       String
+  pub project       String
+  pub model         String
+  pub subagent      bool
+  pub turn          String
+  pub start         i64
+  pub end           (Option i64)
+  pub input_bytes   u64
+  pub result_bytes  u64
+  pub error         bool
+  pub call_tokens   u64
+  pub result_tokens u64
+  pub from_bytes    bool
+
+-- What a file gave.
+@derive Debug Clone Default PartialEq Eq
+pub data Parsed
+  pub calls     (Vec Call)
+  pub turns     (Vec Turn)
+  pub bad_lines u64
+
+-- One assistant content block.
+@derive Debug Clone PartialEq Eq
+data Block
+  turn    String
+  model   String
+  session String
+  at      i64
+  usage   Usage
+  weight  u64
+  tool    (Option (String, String, u64))
+
+-- One tool_result.
+@derive Debug Clone PartialEq Eq
+data Answer
+  id    String
+  at    i64
+  bytes u64
+  error bool
+
+@derive Debug Clone PartialEq Eq
+data Event
+  = Said Block
+  | Answered Answer
+
+len_of : usize -> u64
+len_of n = (u64::try_from n).unwrap_or u64::MAX
+
+num : &Value -> &str -> u64
+num v key = ((v.get key).and_then (\n -> n.as_u64 ())).unwrap_or 0
+
+text_of : &Value -> &str -> String
+text_of v key = (((v.get key).and_then (\s -> s.as_str ())).unwrap_or "").to_string ()
+
+usage_of : &Value -> Usage
+usage_of u = Usage {
+  input = num u "input_tokens",
+  cache_read = num u "cache_read_input_tokens",
+  cache_creation = num u "cache_creation_input_tokens",
+  output = num u "output_tokens",
+}
+
+-- The size of a result's content: a string's bytes, anything else as JSON text.
+content_bytes : &Value -> u64
+content_bytes c =
+  | c.as_str () is Some s = len_of $ s.len ()
+  | c.is_null ()          = 0
+  | _                     = len_of $ (c.to_string ()).len ()
+
+-- The weight of a block for sharing out the turn's output tokens, and the
+-- call it makes, if any.
+block_of : &Value -> (u64, Option (String, String, u64))
+block_of part =
+  kind = text_of part "type"
+  | kind == "tool_use" =
+    name  = text_of part "name"
+    bytes = ((part.get "input").map (\i -> len_of $ (i.to_string ()).len ())).unwrap_or 0
+    (bytes + len_of (name.len ()), Some (text_of part "id", name, bytes))
+  | kind == "text"     = (len_of $ (text_of part "text").len (), None)
+  | kind == "thinking" = (len_of $ (text_of part "thinking").len (), None)
+  | _                  = (0, None)
+
+-- The events of one line. Err: a line that should have been JSON and was not.
+events_of : &str -> Result (Vec Event) ()
+events_of line =
+  said     = line.contains "\"type\":\"assistant\""
+  answered = line.contains "\"tool_result\""
+  | !said && !answered = Ok $ Vec::new ()
+  | _                  =
+    v = ((serde_json::from_str line : Result Value serde_json::Error).map_err (\_ -> ()))?
+    kind    = text_of (&v) "type"
+    stamp   = parse_ms $ &text_of (&v) "timestamp"
+    | kind != "assistant" && kind != "user" = return Ok (Vec::new ())
+    at      = (stamp.ok_or (()))?
+    session = text_of (&v) "sessionId"
+    null    = Value::Null
+    msg     = (v.get "message").unwrap_or (&null)
+    empty   = Vec::new () : Vec Value
+    parts   = ((msg.get "content").and_then (\c -> c.as_array ())).unwrap_or (&empty)
+    mut out = Vec::new () : Vec Event
+    mut it = parts.iter ()
+    | kind == "assistant" =
+      turn  = text_of msg "id"
+      model = text_of msg "model"
+      usage = usage_of $ (msg.get "usage").unwrap_or (&null)
+      loop
+        Some p = it.next () else break
+        (weight, tool) = block_of p
+        out.push $ Event::Said (Block {
+          turn = turn.clone (),
+          model = model.clone (),
+          session = session.clone (),
+          at,
+          usage = usage.clone (),
+          weight,
+          tool,
+        })
+      ()
+    | kind == "user"      =
+      loop
+        Some p = it.next () else break
+        | text_of p "type" == "tool_result" = out.push $ Event::Answered (Answer {
+          id = text_of p "tool_use_id",
+          at,
+          bytes = content_bytes $ (p.get "content").unwrap_or (&null),
+          error = ((p.get "is_error").and_then (\e -> e.as_bool ())).unwrap_or false,
+        })
+      ()
+    Ok out
+
+-- A turn while it is read: its usage and the sum of its block weights.
+@derive Debug Clone
+data Open
+  id     String
+  usage  Usage
+  weight u64
+
+prompt : &Usage -> u128
+prompt u = u128::from u.input + u128::from u.cache_read + u128::from u.cache_creation
+
+-- `total * part / whole`, rounded down; 0 when `whole` is.
+share : u64 -> u64 -> u64 -> u64
+share total part whole =
+  | whole == 0 = 0
+  | _          = (u64::try_from (u128::from total * u128::from part / u128::from whole)).unwrap_or u64::MAX
+
+-- The estimate when the usage cannot tell: four bytes a token.
+by_bytes : u64 -> u64
+by_bytes bytes = bytes.div_ceil 4
+
+-- A transcript's text to its calls and turns.
+pub parse : &Source -> &str -> Parsed
+parse source text =
+  mut bad    = 0 : u64
+  mut events = Vec::new () : Vec Event
+  mut lines = text.lines ()
+  loop
+    Some line = lines.next () else break
+    | events_of line is Ok more = events.extend more
+    | _                             =
+      bad += 1
+  attribute source events bad
+
+attribute : &Source -> Vec Event -> u64 -> Parsed
+attribute source events bad =
+  mut turns   = Vec::new () : Vec Open
+  mut index   = HashMap::new () : HashMap String usize
+  mut calls   = Vec::new () : Vec Call
+  mut weights = Vec::new () : Vec (usize, u64)
+  mut by_id   = HashMap::new () : HashMap String usize
+  -- (call, gap): the gap is the number of turns seen when the result came.
+  mut answers = Vec::new () : Vec (usize, usize)
+  mut it = events.into_iter ()
+  loop
+    Some e = it.next () else break
+    | e is Event::Said b && b.model != "<synthetic>" =
+      | !(index.contains_key (&b.turn)) =
+        index.insert (b.turn.clone ()) (turns.len ())
+        turns.push $ Open {
+          id = b.turn.clone (),
+          usage = b.usage.clone (),
+          weight = 0,
+        }
+      t = *((index.get (&b.turn)).unwrap_or (&0))
+      turns[t].weight += b.weight
+      | (&b.tool) is Some (id, name, bytes) && !(by_id.contains_key (id)) =
+        by_id.insert (id.clone ()) (calls.len ())
+        weights.push (t, b.weight)
+        calls.push $ Call {
+          id = id.clone (),
+          tool = name.clone (),
+          session = b.session.clone (),
+          project = source.project.clone (),
+          model = b.model.clone (),
+          subagent = source.subagent,
+          turn = b.turn.clone (),
+          start = b.at,
+          end = None,
+          input_bytes = *bytes,
+          result_bytes = 0,
+          error = false,
+          call_tokens = 0,
+          result_tokens = 0,
+          from_bytes = false,
+        }
+      ()
+    | e is Event::Answered a =
+      | by_id.get (&a.id) is Some i && calls[*i].end.is_none () =
+        c = *i
+        calls[c].end := Some a.at
+        calls[c].result_bytes := a.bytes
+        calls[c].error := a.error
+        answers.push (c, turns.len ())
+      ()
+    | _ = ()
+  mut k = 0 : usize
+  loop
+    | k >= calls.len () =
+      break
+    (t, w) = weights[k]
+    calls[k].call_tokens := share (turns[t].usage.output) w (turns[t].weight)
+    k += 1
+  results (&turns) (&mut calls) (&answers)
+  Parsed {
+    calls,
+    turns = (turns.into_iter ().map (\o -> Turn {
+      id = o.id,
+      usage = o.usage,
+    })).collect (),
+    bad_lines = bad,
+  }
+
+-- Result tokens, gap by gap.
+results : &[Open] -> &mut [Call] -> &[(usize, usize)] -> ()
+results turns calls answers =
+  mut gap = 0 : usize
+  loop
+    | gap > turns.len () =
+      break
+    mine  = ((answers.iter ().filter (\a -> a.1 == gap)).map (\a -> a.0)).collect () : Vec usize
+    bytes = (mine.iter ().map (\c -> calls[*c].result_bytes)).sum () : u64
+    grown = growth turns gap
+    mut it = mine.iter ()
+    loop
+      Some c = it.next () else break
+      | grown is Some g =
+        calls[*c].result_tokens := share_or_even g (calls[*c].result_bytes) bytes (mine.len ())
+      | _               =
+        calls[*c].result_tokens := by_bytes calls[*c].result_bytes
+        calls[*c].from_bytes := true
+    gap += 1
+  ()
+
+-- A result's share of the growth: by bytes, or evenly when no result has any.
+share_or_even : u64 -> u64 -> u64 -> usize -> u64
+share_or_even grown part whole count =
+  | whole == 0 = share grown 1 (len_of count)
+  | _          = share grown part whole
+
+-- How much the prompt grew across gap `g` (between turn g-1 and turn g), when it did.
+growth : &[Open] -> usize -> Option u64
+growth turns g =
+  | g == 0 = None
+  | _      =
+    before = (turns.get (g - 1))?
+    after  = (turns.get g)?
+    up     = prompt (&after.usage)
+    base   = prompt (&before.usage) + u128::from before.usage.output
+    | up > base = (u64::try_from (up - base)).ok ()
+    | _         = None
+
+@cfg test
+alpha : Source
+alpha = Source {
+  path = "-p-alpha/S1.jsonl".to_string (),
+  project = "-p-alpha".to_string (),
+  subagent = false,
+  modified = 0,
+}
+
+-- A fixture transcript under tests/fixtures/projects.
+@cfg test
+pub fixture_text : &str -> String
+fixture_text rel =
+  dir = env! \-> "CARGO_MANIFEST_DIR"
+  (std::fs::read_to_string "{dir}/tests/fixtures/projects/{rel}").expect "a fixture"
+
+test "a transcript's calls: times, sizes, tokens"
+  p = parse (&alpha ()) (&fixture_text "-p-alpha/S1.jsonl")
+  assert_eq! \-> p.bad_lines \-> 1
+  ids = (p.calls.iter ().map (\c -> c.id.as_str ())).collect () : Vec (&str)
+  assert_eq! \-> ids \-> ["t1", "t2", "t3"].to_vec ()
+  t1 = &p.calls[0]
+  assert_eq! \-> (t1.tool.as_str (), t1.session.as_str (), t1.project.as_str (), t1.model.as_str (), t1.turn.as_str ()) \-> ("Read", "S1", "-p-alpha", "claude-test-1", "m1")
+  assert_eq! \-> (t1.start, t1.end) \-> (1797760801000, Some 1797760802000)
+  assert_eq! \-> (t1.input_bytes, t1.result_bytes, t1.error, t1.subagent) \-> (18, 8, false, false)
+  assert_eq! \-> (t1.call_tokens, t1.result_tokens, t1.from_bytes) \-> (25, 40, false)
+  t2 = &p.calls[1]
+  assert_eq! \-> (t2.tool.as_str (), t2.error, t2.result_bytes, t2.call_tokens, t2.result_tokens) \-> ("Bash", true, 12, 22, 60)
+  t3 = &p.calls[2]
+  assert_eq! \-> (t3.turn.as_str (), t3.result_bytes, t3.call_tokens, t3.result_tokens, t3.from_bytes) \-> ("m2", 32, 18, 8, true)
+  turns = (p.turns.iter ().map (\t -> (t.id.as_str (), t.usage.output))).collect () : Vec (&str, u64)
+  assert_eq! \-> turns \-> [("m1", 50), ("m2", 20)].to_vec ()
+
+test "lines that are not calls"
+  assert_eq! \-> events_of "{{\"type\":\"summary\"}}" \-> Ok (Vec::new ())
+  assert_eq! \-> events_of "{{\"type\":\"api-request-blob\",\"x\":\"tool_result\"}}" \-> Ok (Vec::new ())
+  assert_eq! \-> events_of "{{\"type\":\"user\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"message\":{{\"content\":\"tool_result as text\"}}}}" \-> Ok (Vec::new ())
+  assert_eq! \-> events_of "{{\"type\":\"assistant\"}}" \-> Err (())
+  assert_eq! \-> events_of "{{\"type\":\"assistant\", nope" \-> Err (())
+  assert_eq! \-> events_of "plain text" \-> Ok (Vec::new ())
+
+test "result sizes and block weights"
+  assert_eq! \-> content_bytes (&Value::Null) \-> 0
+  assert_eq! \-> content_bytes (&Value::from "héllo") \-> 6
+  arr = (serde_json::from_str "[1,2]" : Result Value serde_json::Error).expect "json"
+  assert_eq! \-> content_bytes (&arr) \-> 5
+  other = (serde_json::from_str "{{\"type\":\"image\"}}" : Result Value serde_json::Error).expect "json"
+  assert_eq! \-> block_of (&other) \-> (0, None)
+  thinking = (serde_json::from_str "{{\"type\":\"thinking\",\"thinking\":\"abc\"}}" : Result Value serde_json::Error).expect "json"
+  assert_eq! \-> block_of (&thinking) \-> (3, None)
+
+test "a result after a compaction, or with an empty answer, or none at all"
+  -- m2's prompt is smaller than m1's: no growth, so bytes / 4. The second gap
+  -- has two empty results: the growth is shared evenly. The last call is never answered.
+  text = [
+    "{{\"type\":\"assistant\",\"sessionId\":\"S\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"message\":{{\"id\":\"m1\",\"model\":\"m\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"Read\",\"input\":{{}}}}],\"usage\":{{\"input_tokens\":1000,\"output_tokens\":10}}}}}}",
+    "{{\"type\":\"user\",\"sessionId\":\"S\",\"timestamp\":\"2026-12-20T10:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"123456789\"}}]}}}}",
+    "{{\"type\":\"assistant\",\"sessionId\":\"S\",\"timestamp\":\"2026-12-20T10:00:02Z\",\"message\":{{\"id\":\"m2\",\"model\":\"m\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"b\",\"name\":\"Bash\",\"input\":{{}}}},{{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"Bash\",\"input\":{{}}}}],\"usage\":{{\"input_tokens\":100,\"output_tokens\":0}}}}}}",
+    "{{\"type\":\"user\",\"sessionId\":\"S\",\"timestamp\":\"2026-12-20T10:00:03Z\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"b\"}},{{\"type\":\"tool_result\",\"tool_use_id\":\"c\",\"content\":\"\"}},{{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"again\"}},{{\"type\":\"tool_result\",\"tool_use_id\":\"zz\",\"content\":\"stranger\"}}]}}}}",
+    "{{\"type\":\"assistant\",\"sessionId\":\"S\",\"timestamp\":\"2026-12-20T10:00:04Z\",\"message\":{{\"id\":\"m3\",\"model\":\"m\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"d\",\"name\":\"Read\",\"input\":{{}}}},{{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"Read\",\"input\":{{}}}}],\"usage\":{{\"input_tokens\":151,\"output_tokens\":3}}}}}}",
+  ].join "\n"
+  p = parse (&alpha ()) (&text)
+  got = (p.calls.iter ().map (\c -> (c.id.as_str (), c.result_tokens, c.from_bytes, c.end.is_some ()))).collect () : Vec (&str, u64, bool, bool)
+  assert_eq! \-> got \-> [("a", 3, true, true), ("b", 25, false, true), ("c", 25, false, true), ("d", 0, false, false)].to_vec ()
+  assert_eq! \-> p.calls[0].call_tokens \-> 10
+  assert_eq! \-> p.calls[1].result_bytes \-> 0
+  assert_eq! \-> (share 5 1 0, share_or_even 9 0 0 3, by_bytes 0, by_bytes 5) \-> (0, 3, 0, 2)
