@@ -321,3 +321,7 @@ test "compare: the reverse is better, too few is unknown, as JSON"
   w = (serde_json::from_str (&few.out) : Result serde_json::Value serde_json::Error).expect "json"
   assert_eq! \-> (w["tokens"]["verdict"].as_str (), w["min"].as_u64 (), w["band_pct"].as_u64 ()) \-> (Some "unknown", Some 10, Some 10)
   assert_eq! \-> few.code \-> Some 0
+
+test "commands that read nothing: no answer, no scope"
+  assert_eq! \-> answer (&Command::Help) (Ok (Corpus::default ())) \-> done (String::new ())
+  assert_eq! \-> scope (&Command::Version) ("/h".to_string ()) \-> ("/h".to_string (), None)
