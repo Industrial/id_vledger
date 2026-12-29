@@ -10,11 +10,16 @@ binary `vledger`) and a flake (package, overlay, checks). It is part of a set of
 | Path | What |
 |------|------|
 | `src/cli.vlt` | Pure: the command line |
+| `src/time.vlt` | Pure: UTC timestamps and dates as milliseconds |
+| `src/transcript.vlt` | Pure: one transcript to its tool calls, turns and token estimates (metrics only) |
+| `src/stats.vlt` | Pure: filters, groups, nearest-rank percentiles, cohort verdicts |
+| `src/render.vlt` | Pure: text tables and JSON v1 |
 | `src/ports.vlt` | The capabilities: every way the program touches the world |
 | `src/app.vlt` | The program over the capabilities, tested on in-memory ones |
 | `src/live.vlt` | The real capabilities and the entry point; the only file that touches the machine |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
 | `tests/vlt` | Tests of the binary itself |
+| `tests/fixtures/projects` | Synthetic transcripts (never real data: transcripts can hold secrets) |
 | `coverage.toml` | `min = N`, the coverage gate's minimum; nothing else is allowed in it |
 | `nix/package.nix` | The package, from `Cargo.lock` alone (no generated Cargo.nix) |
 | `devenv.nix` | The development environment; `flake.nix` never imports it |

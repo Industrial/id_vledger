@@ -1,8 +1,8 @@
-//! id_vledger (binary `vledger`): the id_v* repository template's program.
+//! id_vledger (binary `vledger`): token and time accounting for agent tool calls, from Claude Code transcripts.
 //!
 //! The source is Voltaic on id_effect:
-//! - `src/cli.vlt`: the command line (pure).
-//! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status.
+//! - `src/cli.vlt`, `src/time.vlt`, `src/transcript.vlt`, `src/stats.vlt`, `src/render.vlt`: pure.
+//! - `src/ports.vlt`: the capabilities: stdout, stderr, the exit status, the transcripts.
 //! - `src/app.vlt`: the program over the capabilities, tested on in-memory ones.
 //! - `src/live.vlt`: the real capabilities and the entry point.
 //!
