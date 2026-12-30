@@ -1,0 +1,165 @@
+-- Reports as text (a table for an LLM reader: one header, one row a group,
+-- nothing repeated) and as JSON (`--json`, version 1, documented in README).
+
+import serde_json::{Map, Value}
+
+import crate::stats::{Comparison, Dist, Report, Side, Summary, by_name, verdict_name}
+import crate::time::day_of
+import crate::transcript::Usage
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object (pairs.into_iter ().collect () : Map String Value)
+
+dist_json : &Dist -> Value
+dist_json d = object_of $ [pair "p50" (Value::from d.p50), pair "p90" (Value::from d.p90), pair "total" (Value::from d.total)].to_vec ()
+
+-- A summary's fields, first `extra` (a group's key).
+summary_fields : Vec (String, Value) -> &Summary -> Value
+summary_fields extra s =
+  mut out = extra
+  out.push (pair "calls" (Value::from s.calls))
+  out.push (pair "failed" (Value::from s.failed))
+  out.push (pair "open" (Value::from s.open))
+  out.push (pair "from_bytes" (Value::from s.from_bytes))
+  out.push (pair "ms" (dist_json (&s.ms)))
+  out.push (pair "tokens" (dist_json (&s.tokens)))
+  out.push (pair "call_tokens" (dist_json (&s.call_tokens)))
+  out.push (pair "result_tokens" (dist_json (&s.result_tokens)))
+  out.push (pair "input_bytes" (dist_json (&s.input_bytes)))
+  out.push (pair "result_bytes" (dist_json (&s.result_bytes)))
+  object_of out
+
+usage_json : &Usage -> Value
+usage_json u = object_of $ [pair "input" (Value::from u.input), pair "cache_read" (Value::from u.cache_read), pair "cache_creation" (Value::from u.cache_creation), pair "output" (Value::from u.output)].to_vec ()
+
+or_null : Option i64 -> Value
+or_null v = v.map_or Value::Null (\x -> Value::from x)
+
+pub report_json : &Report -> String
+report_json r =
+  groups = (r.groups.iter ().map (\g -> summary_fields ([pair "key" (Value::from (g.key.clone ()))].to_vec ()) (&g.summary))).collect () : Vec Value
+  head = [
+    pair "vledger" (Value::from 1),
+    pair "kind" (Value::from "report"),
+    pair "by" (Value::from (by_name r.by)),
+    pair "sessions" (Value::from r.sessions),
+    pair "first_ms" (or_null r.first),
+    pair "last_ms" (or_null r.last),
+    pair "files" (Value::from r.files),
+    pair "unreadable" (Value::from r.unreadable),
+    pair "bad_lines" (Value::from r.bad_lines),
+    pair "repeated" (Value::from r.repeated),
+    pair "turns" (Value::from r.turns),
+    pair "usage" (usage_json (&r.usage)),
+    pair "total" (summary_fields (Vec::new ()) (&r.total)),
+    pair "groups" (Value::Array groups),
+  ].to_vec ()
+  "{object_of head}\n"
+
+-- Tenths of a percent as a number with one decimal.
+pct : i64 -> Value
+pct tenths =
+  text = signed_plain tenths
+  Value::from ((text.parse () : Result f64 std::num::ParseFloatError).unwrap_or 0.0)
+
+side_json : &Side -> Value
+side_json s = object_of $ [pair "a" (Value::from s.a), pair "b" (Value::from s.b), pair "delta_pct" (s.delta.map_or Value::Null pct), pair "verdict" (Value::from (verdict_name s.verdict))].to_vec ()
+
+pub compare_json : &Comparison -> String
+compare_json c =
+  body = [
+    pair "vledger" (Value::from 1),
+    pair "kind" (Value::from "compare"),
+    pair "band_pct" (Value::from c.band),
+    pair "min" (Value::from c.min),
+    pair "a" (summary_fields (Vec::new ()) (&c.a)),
+    pair "b" (summary_fields (Vec::new ()) (&c.b)),
+    pair "tokens" (side_json (&c.tokens)),
+    pair "time" (side_json (&c.time)),
+  ].to_vec ()
+  "{object_of body}\n"
+
+-- Milliseconds as seconds with three decimals.
+pub secs : u64 -> String
+secs ms =
+  frac = ms % 1000
+  zeros =
+    | frac < 10  = "00"
+    | frac < 100 = "0"
+    | _          = ""
+  "{ms / 1000}.{zeros}{frac}"
+
+-- Tenths of a percent, signed, one decimal: -12.5, 3.0.
+signed_plain : i64 -> String
+signed_plain t =
+  | t < 0 = "-{(-t) / 10}.{(-t) % 10}"
+  | _     = "{t / 10}.{t % 10}"
+
+-- Tenths of a percent as a signed percentage.
+pub signed : Option i64 -> String
+signed d =
+  | d is Some t && t >= 0 = "+{signed_plain t}%"
+  | d is Some t           = "{signed_plain t}%"
+  | _                      = "n/a".to_string ()
+
+-- `text` padded to `width` columns, on the right (left) or the left (right).
+pub left : &str -> usize -> String
+left text width = "{text}{" ".repeat (width.saturating_sub (text.chars ().count ()))}"
+
+pub right : &str -> usize -> String
+right text width = "{" ".repeat (width.saturating_sub (text.chars ().count ()))}{text}"
+
+num : u64 -> usize -> String
+num n width = right (&n.to_string ()) width
+
+-- The columns after the first, for one summary.
+row : &Summary -> String
+row s =
+  ms  = &s.ms
+  tok = &s.tokens
+  [num s.calls 7, num s.failed 6, num s.open 6, right (&secs ms.p50) 10, right (&secs ms.p90) 10, right (&secs ms.total) 12, num tok.p50 9, num tok.p90 9, num tok.total 12].concat ()
+
+const COLUMNS : &str = "  calls  fail  open     s_p50     s_p90     s_total  tok_p50  tok_p90   tok_total"
+
+span : &Report -> String
+span r =
+  | r.first is Some f && r.last is Some l = "{day_of f}..{day_of l} UTC"
+  | _                                     = "no calls".to_string ()
+
+pub report_text : &Report -> String
+report_text r =
+  longest = ((r.groups.iter ().map (\g -> g.key.chars ().count ())).max ()).unwrap_or 0
+  width   = longest.max 7
+  mut out = "vledger: {r.total.calls} calls in {r.sessions} sessions, {span r}, by {by_name r.by}. s: seconds tool_use to tool_result; tok: tokens per call, estimated (its share of the turn's output + its result's share of the next prompt's growth).\n"
+  out.push_str (&"{left (by_name r.by) width}{COLUMNS}\n")
+  mut it = r.groups.iter ()
+  loop
+    Some g = it.next () else break
+    out.push_str (&"{left (&g.key) width}{row (&g.summary)}\n")
+  out.push_str (&"{left "(all)" width}{row (&r.total)}\n")
+  u = &r.usage
+  out.push_str (&"usage, exact, {r.turns} turns: input {u.input}, cache_read {u.cache_read}, cache_creation {u.cache_creation}, output {u.output}\n")
+  out.push_str (&"files {r.files} ({r.unreadable} unreadable), bad lines {r.bad_lines}, repeated calls dropped {r.repeated}, result tokens from bytes/4 {r.total.from_bytes}\n")
+  out
+
+pub compare_text : &Comparison -> String
+compare_text c =
+  mut out = "vledger compare: A is the baseline, B the candidate; verdicts on medians, within {c.band}% either way is same, fewer than {c.min} samples on a side is unknown.\n"
+  out.push_str (&"{left "cohort" 7}{COLUMNS}\n")
+  out.push_str (&"{left "A" 7}{row (&c.a)}\n")
+  out.push_str (&"{left "B" 7}{row (&c.b)}\n")
+  out.push_str "measure        A_p50        B_p50     delta  verdict\n"
+  t = &c.tokens
+  out.push_str (&"{left "tokens" 7}{num t.a 13}{num t.b 13}{right (&signed t.delta) 10}  {verdict_name t.verdict}\n")
+  s = &c.time
+  out.push_str (&"{left "seconds" 7}{right (&secs s.a) 13}{right (&secs s.b) 13}{right (&signed s.delta) 10}  {verdict_name s.verdict}\n")
+  out
+
+test "numbers as text"
+  assert_eq! \-> ([secs 0, secs 7, secs 45, secs 1234, secs 61000].to_vec ()) \-> ["0.000", "0.007", "0.045", "1.234", "61.000"].to_vec ()
+  assert_eq! \-> ([signed (Some 125), signed (Some (-5)), signed (Some 0), signed None].to_vec ()) \-> ["+12.5%", "-0.5%", "+0.0%", "n/a"].to_vec ()
+  assert_eq! \-> (left "ab" 4, right "ab" 4, left "abcde" 2) \-> ("ab  ".to_string (), "  ab".to_string (), "abcde".to_string ())
+  assert_eq! \-> pct (-125) \-> Value::from (-12.5)

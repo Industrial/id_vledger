@@ -1,0 +1,408 @@
+-- The numbers (pure): which calls a filter keeps, groups, nearest-rank
+-- percentiles, and the cohort verdicts of `compare`.
+--
+-- Percentiles are nearest-rank: of n sorted values, p50 is the ceil(n/2)-th
+-- and p90 the ceil(9n/10)-th, so every figure is one that was measured. Time
+-- is over the calls that got a result; a call without one is `open`.
+
+import std::collections::{BTreeMap, HashMap, HashSet}
+
+import crate::time::day_of
+import crate::transcript::{Call, Parsed, Usage}
+
+-- Which calls count. Every field that is set must hold; `tools` empty means any.
+@derive Debug Clone Default PartialEq Eq
+pub data Filter
+  pub since    (Option i64)
+  pub until    (Option i64)
+  pub project  (Option String)
+  pub session  (Option String)
+  pub model    (Option String)
+  pub tools    (Vec String)
+  pub subagent (Option bool)
+
+-- Whether `f` keeps `c`: since <= start < until, project and model by
+-- substring, session by prefix, tool by full name.
+pub keeps : &Filter -> &Call -> bool
+keeps f c =
+  after   = f.since.is_none_or (\s -> c.start >= s)
+  before  = f.until.is_none_or (\u -> c.start < u)
+  project = f.project.as_ref ().is_none_or (\p -> c.project.contains (p.as_str ()))
+  session = f.session.as_ref ().is_none_or (\s -> c.session.starts_with (s.as_str ()))
+  model   = f.model.as_ref ().is_none_or (\m -> c.model.contains (m.as_str ()))
+  tool    = f.tools.is_empty () || f.tools.contains (&c.tool)
+  agent   = f.subagent.is_none_or (\a -> c.subagent == a)
+  after && before && project && session && model && tool && agent
+
+-- How a report is grouped.
+@derive Debug Clone Copy PartialEq Eq
+pub data By
+  = Tool
+  | Session
+  | Day
+  | Model
+
+pub by_name : By -> &'static str
+by_name by =
+  | by is By::Tool    = "tool"
+  | by is By::Session = "session"
+  | by is By::Day     = "day"
+  | _                 = "model"
+
+key_of : By -> &Call -> String
+key_of by c =
+  | by is By::Tool    = c.tool.clone ()
+  | by is By::Session = c.session.clone ()
+  | by is By::Day     = day_of c.start
+  | _                 = c.model.clone ()
+
+-- p50, p90 and the sum of some values.
+@derive Debug Clone Default PartialEq Eq
+pub data Dist
+  pub p50   u64
+  pub p90   u64
+  pub total u64
+
+-- The nearest-rank `pct` percentile of sorted values (0 when there are none).
+pub rank : &[u64] -> u64 -> u64
+rank sorted pct =
+  n   = (u64::try_from $ sorted.len ()).unwrap_or u64::MAX
+  at  = (pct * n).div_ceil 100
+  idx = (usize::try_from at).unwrap_or 0
+  | idx == 0 = (sorted.first ()).copied ().unwrap_or 0
+  | _        = (sorted.get (idx - 1)).copied ().unwrap_or 0
+
+pub dist : Vec u64 -> Dist
+dist values =
+  mut v = values
+  v.sort_unstable ()
+  Dist {
+    p50 = rank (&v) 50,
+    p90 = rank (&v) 90,
+    total = v.iter ().fold 0 (\a b -> a.saturating_add (*b)),
+  }
+
+-- What a set of calls adds up to. `tokens` per call is its call tokens plus
+-- its result tokens (both estimates); `from_bytes` counts the calls whose
+-- result tokens came from bytes / 4.
+@derive Debug Clone Default PartialEq Eq
+pub data Summary
+  pub calls        u64
+  pub failed       u64
+  pub open         u64
+  pub from_bytes   u64
+  pub ms           Dist
+  pub tokens       Dist
+  pub call_tokens  Dist
+  pub result_tokens Dist
+  pub input_bytes  Dist
+  pub result_bytes Dist
+
+count : usize -> u64
+count n = (u64::try_from n).unwrap_or u64::MAX
+
+pub tokens_of : &Call -> u64
+tokens_of c = c.call_tokens.saturating_add c.result_tokens
+
+-- A call's time in milliseconds, if it got a result.
+pub ms_of : &Call -> Option u64
+ms_of c = c.end.map (\e -> (u64::try_from (e - c.start)).unwrap_or 0)
+
+pub summary : &[&Call] -> Summary
+summary calls =
+  Summary {
+    calls = count $ calls.len (),
+    failed = count $ (calls.iter ().filter (\c -> c.error)).count (),
+    open = count $ (calls.iter ().filter (\c -> c.end.is_none ())).count (),
+    from_bytes = count $ (calls.iter ().filter (\c -> c.from_bytes)).count (),
+    ms = dist $ (calls.iter ().filter_map (\c -> ms_of c)).collect (),
+    tokens = dist $ (calls.iter ().map (\c -> tokens_of c)).collect (),
+    call_tokens = dist $ (calls.iter ().map (\c -> c.call_tokens)).collect (),
+    result_tokens = dist $ (calls.iter ().map (\c -> c.result_tokens)).collect (),
+    input_bytes = dist $ (calls.iter ().map (\c -> c.input_bytes)).collect (),
+    result_bytes = dist $ (calls.iter ().map (\c -> c.result_bytes)).collect (),
+  }
+
+-- Every file's calls and turns together, each call and turn once.
+@derive Debug Clone Default PartialEq Eq
+pub data Corpus
+  pub calls      (Vec Call)
+  pub turns      (HashMap String Usage)
+  pub files      u64
+  pub unreadable u64
+  pub bad_lines  u64
+  pub repeated   u64
+
+-- The files' results (None: a file that could not be read), in order. A call
+-- seen in an earlier file (a resumed session repeats its history) is
+-- counted once, from the first file, and the rest are `repeated`.
+pub corpus : Vec (Option Parsed) -> Corpus
+corpus parsed =
+  mut out  = Corpus::default ()
+  mut seen = HashSet::new () : HashSet String
+  mut it = parsed.into_iter ()
+  loop
+    Some p = it.next () else break
+    out.files += 1
+    | p is Some file =
+      out.bad_lines += file.bad_lines
+      mut ts = file.turns.into_iter ()
+      loop
+        Some t = ts.next () else break
+        (out.turns.entry (t.id)).or_insert (t.usage)
+      mut cs = file.calls.into_iter ()
+      loop
+        Some c = cs.next () else break
+        | seen.insert (c.id.clone ()) = out.calls.push c
+        | _                           =
+          out.repeated += 1
+    | _              =
+      out.unreadable += 1
+  out
+
+-- One group of a report.
+@derive Debug Clone PartialEq Eq
+pub data Group
+  pub key     String
+  pub summary Summary
+
+@derive Debug Clone PartialEq Eq
+pub data Report
+  pub by         By
+  pub groups     (Vec Group)
+  pub total      Summary
+  pub sessions   u64
+  pub first      (Option i64)
+  pub last       (Option i64)
+  pub turns      u64
+  pub usage      Usage
+  pub files      u64
+  pub unreadable u64
+  pub bad_lines  u64
+  pub repeated   u64
+
+pub selected : given <'a> &'a Corpus -> &Filter -> Vec (&'a Call)
+selected all f = (all.calls.iter ().filter (\c -> keeps f c)).collect ()
+
+-- The exact usage of the distinct turns the calls were made in.
+usage_of : &Corpus -> &[&Call] -> (u64, Usage)
+usage_of all calls =
+  mut ids = (calls.iter ().map (\c -> c.turn.as_str ())).collect () : Vec (&str)
+  ids.sort_unstable ()
+  ids.dedup ()
+  mut u = Usage::default ()
+  mut known = 0 : u64
+  mut it = ids.iter ()
+  loop
+    Some id = it.next () else break
+    | all.turns.get (*id) is Some t =
+      known += 1
+      u.input += t.input
+      u.cache_read += t.cache_read
+      u.cache_creation += t.cache_creation
+      u.output += t.output
+  (known, u)
+
+pub report : &Corpus -> &Filter -> By -> Report
+report all f by =
+  calls = selected all f
+  mut groups = BTreeMap::new () : BTreeMap String (Vec (&Call))
+  mut it = calls.iter ()
+  loop
+    Some c = it.next () else break
+    (groups.entry (key_of by c)).or_default ().push c
+  mut out = (groups.into_iter ().map (\(key, cs) -> Group {
+    key,
+    summary = summary (&cs),
+  })).collect () : Vec Group
+  | by == By::Tool || by == By::Model = out.sort_by (\x y -> (y.summary.calls.cmp (&x.summary.calls)).then_with (\-> x.key.cmp (&y.key)))
+  mut sessions = (calls.iter ().map (\c -> c.session.as_str ())).collect () : Vec (&str)
+  sessions.sort_unstable ()
+  sessions.dedup ()
+  (turns, usage) = usage_of all (&calls)
+  Report {
+    by,
+    groups = out,
+    total = summary (&calls),
+    sessions = count $ sessions.len (),
+    first = (calls.iter ().map (\c -> c.start)).min (),
+    last = (calls.iter ().map (\c -> c.start)).max (),
+    turns,
+    usage,
+    files = all.files,
+    unreadable = all.unreadable,
+    bad_lines = all.bad_lines,
+    repeated = all.repeated,
+  }
+
+-- How cohort B (the candidate) does against cohort A (the baseline).
+@derive Debug Clone Copy PartialEq Eq
+pub data Verdict
+  = Better
+  | Same
+  | Worse
+  | Unknown
+
+pub verdict_name : Verdict -> &'static str
+verdict_name v =
+  | v is Verdict::Better = "better"
+  | v is Verdict::Same   = "same"
+  | v is Verdict::Worse  = "worse"
+  | _                    = "unknown"
+
+-- One measure of a comparison: the medians, B against A in tenths of a
+-- percent (None when A's median is 0), and the verdict.
+@derive Debug Clone PartialEq Eq
+pub data Side
+  pub a       u64
+  pub b       u64
+  pub delta   (Option i64)
+  pub verdict Verdict
+
+-- `b` against `a`, within `band` percent counting as the same. `enough`:
+-- both cohorts have the minimum of samples; else the verdict is unknown.
+pub side : u64 -> u64 -> u64 -> bool -> Side
+side a b band enough =
+  delta =
+    | a == 0 = None
+    | _      = (i64::try_from ((i128::from b - i128::from a) * 1000 / i128::from a)).ok ()
+  limit = ((i64::try_from band).unwrap_or i64::MAX).saturating_mul 10
+  verdict =
+    | !enough                        = Verdict::Unknown
+    | delta is Some d && d > limit   = Verdict::Worse
+    | delta is Some d && d < -limit  = Verdict::Better
+    | delta.is_none () && b > 0      = Verdict::Worse
+    | _                              = Verdict::Same
+  Side {
+    a,
+    b,
+    delta,
+    verdict,
+  }
+
+@derive Debug Clone PartialEq Eq
+pub data Comparison
+  pub a      Summary
+  pub b      Summary
+  pub band   u64
+  pub min    u64
+  pub tokens Side
+  pub time   Side
+
+-- Cohort A against cohort B: medians of tokens per call and of seconds per
+-- call. Time needs `min` closed calls on each side, tokens `min` calls.
+pub compare : &Corpus -> &Filter -> &Filter -> u64 -> u64 -> Comparison
+compare all fa fb band min =
+  a  = summary $ &selected all fa
+  b  = summary $ &selected all fb
+  ta = a.calls - a.open
+  tb = b.calls - b.open
+  Comparison {
+    tokens = side (a.tokens.p50) (b.tokens.p50) band (a.calls >= min && b.calls >= min),
+    time = side (a.ms.p50) (b.ms.p50) band (ta >= min && tb >= min),
+    a,
+    b,
+    band,
+    min,
+  }
+
+-- Whether any verdict is `worse` (compare then exits 1).
+pub worse : &Comparison -> bool
+worse c = c.tokens.verdict == Verdict::Worse || c.time.verdict == Verdict::Worse
+
+@cfg test
+call : &str -> &str -> i64 -> Option i64 -> u64 -> Call
+call id tool start end tokens = Call {
+  id = id.to_string (),
+  tool = tool.to_string (),
+  session = "S".to_string (),
+  project = "-p".to_string (),
+  model = "m".to_string (),
+  subagent = false,
+  turn = id.to_string (),
+  start,
+  end,
+  input_bytes = 1,
+  result_bytes = 2,
+  error = false,
+  call_tokens = tokens,
+  result_tokens = 0,
+  from_bytes = false,
+}
+
+test "nearest-rank percentiles"
+  assert_eq! \-> rank (&[]) 50 \-> 0
+  assert_eq! \-> rank (&[7]) 90 \-> 7
+  assert_eq! \-> (rank (&[1, 2, 3, 4]) 50, rank (&[1, 2, 3, 4]) 90, rank (&[1, 2, 3, 4]) 0) \-> (2, 4, 1)
+  ten = (1..11).collect () : Vec u64
+  assert_eq! \-> (rank (&ten) 50, rank (&ten) 90) \-> (5, 9)
+  assert_eq! \-> dist ([3, 1, 2].to_vec ()) \-> Dist {
+    p50 = 2,
+    p90 = 3,
+    total = 6,
+  }
+
+test "what a filter keeps"
+  c = call "a" "Read" 1000 None 5
+  assert! \-> keeps (&Filter::default ()) (&c)
+  mut f = Filter::default ()
+  f.since := Some 1000
+  f.until := Some 1001
+  f.project := Some ("p".to_string ())
+  f.session := Some ("S".to_string ())
+  f.model := Some ("m".to_string ())
+  f.tools := ["Read".to_string ()].to_vec ()
+  f.subagent := Some false
+  assert! \-> keeps (&f) (&c)
+  mut later = f.clone ()
+  later.since := Some 1001
+  mut earlier = f.clone ()
+  earlier.until := Some 1000
+  mut other = f.clone ()
+  other.tools := ["Edit".to_string ()].to_vec ()
+  mut agent = f.clone ()
+  agent.subagent := Some true
+  mut session = f.clone ()
+  session.session := Some ("T".to_string ())
+  assert! \-> !(keeps (&later) (&c)) && !(keeps (&earlier) (&c)) && !(keeps (&other) (&c)) && !(keeps (&agent) (&c)) && !(keeps (&session) (&c))
+
+test "verdicts: on medians, in a band, with enough samples"
+  assert_eq! \-> side 100 89 10 true \-> Side {
+    a = 100,
+    b = 89,
+    delta = Some (-110),
+    verdict = Verdict::Better,
+  }
+  assert_eq! \-> (side 100 110 10 true).verdict \-> Verdict::Same
+  assert_eq! \-> (side 100 90 10 true).verdict \-> Verdict::Same
+  assert_eq! \-> (side 100 111 10 true).verdict \-> Verdict::Worse
+  assert_eq! \-> (side 100 50 10 false).verdict \-> Verdict::Unknown
+  assert_eq! \-> side 0 0 10 true \-> Side {
+    a = 0,
+    b = 0,
+    delta = None,
+    verdict = Verdict::Same,
+  }
+  assert_eq! \-> (side 0 1 10 true).verdict \-> Verdict::Worse
+  names = ([Verdict::Better, Verdict::Same, Verdict::Worse, Verdict::Unknown].iter ().map (\v -> verdict_name (*v))).collect () : Vec (&str)
+  assert_eq! \-> names \-> ["better", "same", "worse", "unknown"].to_vec ()
+  bys = ([By::Tool, By::Session, By::Day, By::Model].iter ().map (\b -> by_name (*b))).collect () : Vec (&str)
+  assert_eq! \-> bys \-> ["tool", "session", "day", "model"].to_vec ()
+
+test "a corpus counts each call once and each unreadable file"
+  one = Parsed {
+    calls = [call "a" "Read" 1 (Some 3) 4, call "b" "Edit" 2 None 6].to_vec (),
+    turns = Vec::new (),
+    bad_lines = 2,
+  }
+  two = Parsed {
+    calls = [call "a" "Read" 1 (Some 3) 4].to_vec (),
+    turns = Vec::new (),
+    bad_lines = 1,
+  }
+  all = corpus ([Some one, None, Some two].to_vec ())
+  assert_eq! \-> (all.files, all.unreadable, all.bad_lines, all.repeated, all.calls.len ()) \-> (3, 1, 3, 1, 2)
+  r = report (&all) (&Filter::default ()) By::Model
+  assert_eq! \-> (r.groups.len (), r.turns, r.total.open, r.total.ms.total) \-> (1, 0, 1, 2)
+  cmp = compare (&all) (&Filter::default ()) (&Filter::default ()) 10 1
+  assert_eq! \-> (cmp.tokens.verdict, cmp.time.verdict, worse (&cmp)) \-> (Verdict::Same, Verdict::Same, false)

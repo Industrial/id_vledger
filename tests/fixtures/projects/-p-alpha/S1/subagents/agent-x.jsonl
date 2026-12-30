@@ -1,0 +1,1 @@
+{"type":"assistant","isSidechain":true,"sessionId":"S1","agentId":"x","timestamp":"2026-12-21T09:00:00.000Z","message":{"id":"m3","model":"claude-test-2","role":"assistant","content":[{"type":"tool_use","id":"t4","name":"mcp__vctx__read","input":{}}],"usage":{"input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":8}}}
