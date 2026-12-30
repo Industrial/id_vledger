@@ -132,8 +132,8 @@ readable texts i path = ((texts.get i).cloned ().flatten ()).ok_or_else (\-> fai
 
 -- What a replay needs from its three files (suite, A, B): the suite, both
 -- configurations and the sessions; or the answer when one will not do.
-pub prepared : &Replay -> &str -> &[Option String] -> Result (Suite, Config, Config, Vec Job) Outcome
-prepared r work texts =
+pub prepared : &Replay -> &str -> &str -> &[Option String] -> Result (Suite, Config, Config, Vec Job) Outcome
+prepared r work tag texts =
   suite_text = (readable texts 0 (&r.suite))?
   a_text     = (readable texts 1 (&r.a))?
   b_text     = (readable texts 2 (&r.b))?
@@ -145,6 +145,7 @@ prepared r work texts =
     claude = r.claude.clone (),
     runs = r.runs,
     tasks = r.tasks.clone (),
+    tag = tag.to_string (),
   }
   all   = jobs (&suite) (&a) (&b) (&plan)
   names = r.tasks.join ", "
@@ -205,9 +206,9 @@ session runner job free wait =
   kept  = job.clone ()
   (((gate runner free wait).flat_map (move \room -> attempt again kept room)).any_env ()).flat_map (move \record -> scored job record)
 
-sessions : Replay -> String -> Vec (Option String) -> Effect () Never AppEnv
-sessions r work texts =
-  ready = prepared (&r) (&work) (&texts)
+sessions : Replay -> String -> String -> Vec (Option String) -> Effect () Never AppEnv
+sessions r work tag texts =
+  ready = prepared (&r) (&work) (&tag) (&texts)
   | ready is Err o                 = finish o
   | ready is Ok (suite, a, b, all) =
     rn : Need Runner = need ()
@@ -222,23 +223,24 @@ sessions r work texts =
 
 -- `vledger replay`: read the suite and both configurations, run every
 -- session (`parallel` at a time), and answer with the A/B table.
-replay : Replay -> String -> Effect () Never AppEnv
-replay r work =
+replay : Replay -> String -> String -> Effect () Never AppEnv
+replay r work tag =
   st : Need Store = need ()
   st.flat_map (move \s ->
     store = (*s).clone ()
     files = [r.suite.clone (), r.a.clone (), r.b.clone ()].to_vec ()
     reads = (for_each_par files (move \p -> store.inner.read p) Concurrency::Sequential).any_env ()
-    reads.flat_map (move \texts -> sessions r work texts))
+    reads.flat_map (move \texts -> sessions r work tag texts))
 
 -- The program: `args` without the program's name, `home` the default root,
--- `work` where replay's worktrees go by default, `workers` how many files are
+-- `work` where replay's worktrees go by default, `tag` names this replay's
+-- runs (the time it started), `workers` how many files are
 -- read at once.
-pub program : Vec String -> String -> String -> usize -> Effect () Never AppEnv
-program args home work workers =
+pub program : Vec String -> String -> String -> String -> usize -> Effect () Never AppEnv
+program args home work tag workers =
   first = outcome (&args)
   | first is Err now                = finish now
-  | first is Ok (Command::Replay r) = replay r work
+  | first is Ok (Command::Replay r) = replay r work tag
   | first is Ok command             =
     (root, since) = scope (&command) home
     (load root since workers).flat_map (move \loaded -> finish (answer (&command) loaded))
@@ -408,7 +410,7 @@ ran_with args free =
     }),
   }
   layer = Layer::succeed $ env printed warned status files sessions
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ()) ("/mem".to_string ()) ("/work".to_string ()) 2).provide_layer layer
+  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ()) ("/mem".to_string ()) ("/work".to_string ()) ("t".to_string ()) 2).provide_layer layer
   Ran {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),

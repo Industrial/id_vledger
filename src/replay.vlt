@@ -47,13 +47,17 @@ pub data Config
   pub settings (Option String)
 
 -- Where the worktrees go, which claude runs, how many runs a side, which
--- tasks (none: every task of the suite).
+-- tasks (none: every task of the suite), and this replay's tag: its sessions
+-- run under `work/runs/TAG/`, so no two replays share a directory (the
+-- directory is part of the prompt, and a prompt a past replay cached would
+-- favour the side whose configuration did not change).
 @derive Debug Clone PartialEq Eq
 pub data Plan
   pub work   String
   pub claude String
   pub runs   u64
   pub tasks  (Vec String)
+  pub tag    String
 
 -- One session to run: sh `setup`, then `argv` in `dir`, then sh `check` in
 -- `dir`, then sh `cleanup`.
@@ -184,7 +188,8 @@ job_of suite task a b candidate plan n =
   letter =
     | candidate = "b"
     | _         = "a"
-  dir   = "{plan.work}/runs/{task.id}-{letter}{n}"
+  dir   = "{plan.work}/runs/{plan.tag}/{task.id}-{letter}{n}"
+  runs  = quote (&"{plan.work}/runs/{plan.tag}")
   cache = "{plan.work}/repos/{slug (&task.repo)}"
   qw    = quote (&plan.work)
   qd    = quote (&dir)
@@ -192,8 +197,8 @@ job_of suite task a b candidate plan n =
   ql    = quote (&"{cache}.lock")
   qr    = quote (&task.repo)
   qk    = quote (&task.commit)
-  setup = "set -e; mkdir -p {qw}/repos {qw}/runs; exec 9>{ql}; flock 9; [ -d {qc} ] || git clone --quiet --no-checkout {qr} {qc}; git -C {qc} cat-file -e {qk} 2>/dev/null || git -C {qc} fetch --quiet origin; rm -rf {qd}; git -C {qc} worktree prune; git -C {qc} worktree add --quiet --detach {qd} {qk}"
-  fixed = [plan.claude.as_str (), "-p", task.prompt.as_str (), "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", config.mcp.as_str (), "--permission-mode", "bypassPermissions", "--model", suite.model.as_str ()]
+  setup = "set -e; mkdir -p {qw}/repos {runs}; exec 9>{ql}; flock 9; [ -d {qc} ] || git clone --quiet --no-checkout {qr} {qc}; git -C {qc} cat-file -e {qk} 2>/dev/null || git -C {qc} fetch --quiet origin; rm -rf {qd}; git -C {qc} worktree prune; git -C {qc} worktree add --quiet --detach {qd} {qk}"
+  fixed = [plan.claude.as_str (), "-p", task.prompt.as_str (), "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--exclude-dynamic-system-prompt-sections", "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", config.mcp.as_str (), "--permission-mode", "bypassPermissions", "--model", suite.model.as_str ()]
   mut argv = (fixed.iter ().map (\s -> s.to_string ())).collect () : Vec String
   argv.extend (suite.effort.iter ().flat_map (\e -> ["--effort".to_string (), e.clone ()]))
   argv.extend (config.settings.iter ().flat_map (\s -> ["--settings".to_string (), s.clone ()]))
@@ -480,6 +485,7 @@ plan_of runs = Plan {
   claude = "claude".to_string (),
   runs,
   tasks = Vec::new (),
+  tag = "7".to_string (),
 }
 
 -- B costs twice A's tokens; B fails t2's check.
@@ -527,15 +533,15 @@ test "the sessions: every run of every task on both sides, alternating who goes 
   order = (all.iter ().map (\j -> (j.task.as_str (), j.candidate, j.run))).collect () : Vec (&str, bool, u64)
   assert_eq! \-> order \-> [("t1", false, 1), ("t1", true, 1), ("t2", false, 1), ("t2", true, 1), ("t1", true, 2), ("t1", false, 2), ("t2", true, 2), ("t2", false, 2)].to_vec ()
   j = &all[1]
-  assert_eq! \-> j.dir \-> "/w/runs/t1-b1"
+  assert_eq! \-> j.dir \-> "/w/runs/7/t1-b1"
   assert_eq! \-> j.check \-> "true"
   assert! \-> j.setup.contains "git clone --quiet --no-checkout 'https://x/r.git' '/w/repos/https---x-r-git'" \-> "{j.setup}"
-  assert! \-> j.setup.ends_with "worktree add --quiet --detach '/w/runs/t1-b1' 'c1'" \-> "{j.setup}"
-  assert_eq! \-> j.cleanup \-> "exec 9>'/w/repos/https---x-r-git.lock'; flock 9; git -C '/w/repos/https---x-r-git' worktree remove --force '/w/runs/t1-b1'"
-  want = ["claude", "-p", "it's p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", "{{\"mcpServers\":{{\"v\":{{\"command\":\"v\"}}}}}}", "--permission-mode", "bypassPermissions", "--model", "opus", "--effort", "low", "--settings", "{{\"x\":1}}", "--tools", "Bash"]
+  assert! \-> j.setup.ends_with "worktree add --quiet --detach '/w/runs/7/t1-b1' 'c1'" \-> "{j.setup}"
+  assert_eq! \-> j.cleanup \-> "exec 9>'/w/repos/https---x-r-git.lock'; flock 9; git -C '/w/repos/https---x-r-git' worktree remove --force '/w/runs/7/t1-b1'"
+  want = ["claude", "-p", "it's p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--exclude-dynamic-system-prompt-sections", "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", "{{\"mcpServers\":{{\"v\":{{\"command\":\"v\"}}}}}}", "--permission-mode", "bypassPermissions", "--model", "opus", "--effort", "low", "--settings", "{{\"x\":1}}", "--tools", "Bash"]
   wanted = (want.iter ().map (\w -> w.to_string ())).collect () : Vec String
   assert_eq! \-> j.argv \-> wanted
-  assert_eq! \-> all[0].argv.len () \-> 18
+  assert_eq! \-> all[0].argv.len () \-> 19
   mut only = plan_of 1
   only.tasks := ["t2".to_string ()].to_vec ()
   assert_eq! \-> (jobs (&s) (&a) (&b) (&only)).len () \-> 2
