@@ -2,6 +2,6 @@
   "name": "builtin-files",
   "args": [
     "--tools",
-    "Read,Edit,Write,Glob,Grep,Bash"
+    "Read,Edit,Write,Glob,Grep"
   ]
 }

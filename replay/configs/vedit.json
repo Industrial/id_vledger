@@ -2,7 +2,7 @@
   "name": "vedit",
   "args": [
     "--tools",
-    "Glob,Grep,Bash"
+    "Glob,Grep"
   ],
   "mcp": {
     "mcpServers": {

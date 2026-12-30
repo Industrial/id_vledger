@@ -2,7 +2,7 @@
   "name": "vctx-read",
   "args": [
     "--tools",
-    "Edit,Write,Glob,Grep,Bash",
+    "Glob",
     "--disallowedTools",
     "mcp__vctx__search,mcp__vctx__tree,mcp__vctx__glob,mcp__vctx__symbols,mcp__vctx__uses,mcp__vctx__deps,mcp__vctx__impact,mcp__vctx__index,mcp__vctx__map"
   ],

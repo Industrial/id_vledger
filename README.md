@@ -18,7 +18,7 @@ vledger report --since 2026-12-16 --by day      # the last two weeks, by day
 vledger report --project dotfiles --tool Read --tool mcp__vctx__read --json
 vledger compare --a tool=Read --b tool=mcp__vctx__read
 vledger compare --a until=2026-12-01 --b since=2026-12-01 --tool Bash
-vledger replay --suite replay/suites/read.json --a replay/configs/builtin-files.json --b replay/configs/vctx-read.json
+vledger replay --suite replay/suites/read.json --a replay/configs/builtin-read.json --b replay/configs/vctx-read.json
 vledger --version | --help
 ```
 
@@ -117,7 +117,7 @@ per task:
 
 ```sh
 vledger replay --suite replay/suites/read.json \
-  --a replay/configs/builtin-files.json --b replay/configs/vctx-read.json [--runs 3] [--json]
+  --a replay/configs/builtin-read.json --b replay/configs/vctx-read.json [--runs 3] [--json]
 ```
 
 Options: `--runs N` (default 3) runs a side per task; `--parallel 1|2` sessions
@@ -178,8 +178,10 @@ Measure: {"a":median, "b":median, "delta_pct":N|null, "band_pct":N, "verdict":"â
 
 `replay/` holds a starter set: suites `read` (6 tasks), `edit` (4), `docs` (3)
 and `web` (3) on public repositories at pinned commits, and configs for the
-take-overs: `builtin-files` against `vctx-read` (read suite) and `vedit` (edit
-suite), `context7` against `vdocs`, `builtin-web` against `vweb`. The candidate
+take-overs, each pair with only the tools the question needs: `builtin-read`
+(Read, Glob) against `vctx-read` (Glob, vctx read) on the read suite;
+`builtin-files` (Read, Edit, Write, Glob, Grep) against `vedit` (Glob, Grep,
+vedit) on the edit suite, `context7` against `vdocs`, `builtin-web` against `vweb`. The candidate
 binaries (`vctx`, `vedit`, `vdocs`, `vweb`, `context7-mcp`) are found on `PATH`.
 
 With Nix: `nix run github:Industrial/id_vledger`. With cargo: `cargo install id_vledger`.
