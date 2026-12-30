@@ -30,6 +30,20 @@
       "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
       "prompt": "In src/dedup.vlt, KEEP_SECS is one week. Make it two weeks (and fix its comment if the comment states the duration). Do not build or test.",
       "check": "grep -q \"KEEP_SECS : u64 = 1209600\" src/dedup.vlt && test \"$(git diff --name-only)\" = src/dedup.vlt"
+    },
+    {
+      "id": "jobs-five-edits",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Make exactly these five edits to src/jobs.vlt, in this order, and touch no other line (even if something no longer compiles; do not build or test):\n1. Replace the comment line \"-- The Bash tool's limits: two minutes unless asked, ten at most.\" with \"-- The Bash tool's limits: ninety seconds unless asked, ten minutes at most.\"\n2. Change DEFAULT_TIMEOUT from 120 to 90.\n3. Insert the new line \"pub const MIN_TIMEOUT : u64 = 1\" directly after the line that defines MAX_TIMEOUT.\n4. Delete three lines: the comment \"-- One command may take this much memory, and no swap.\", the line defining MEMORY right below it, and the empty line right below that.\n5. Change GRACE from 2000 to 3000.",
+      "check": "test \"$(sha256sum < src/jobs.vlt | cut -d\" \" -f1)\" = b6d2546f4cbb655999cdb428166313b35271f52f5f77ef58c396b1228c803008 && test \"$(git diff --name-only)\" = src/jobs.vlt"
+    },
+    {
+      "id": "map-five-edits",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "Make exactly these edits to src/map.vlt, in this order, and touch no other line (do not build or test):\n1. Change DEFAULT_BUDGET from 1500 to 2000.\n2. Replace the empty line between the DEFAULT_BUDGET line and the MAX_BUDGET line with the comment line \"-- The largest budget a caller may ask for.\"\n3. In the comment above DAMPING, change \"well before 40\" to \"well before 50\".\n4. Change ROUNDS from 40 to 50.\n5. Rename SHOWN_DEFS to SHOWN_DEFINITIONS at both places it appears in this file.",
+      "check": "test \"$(sha256sum < src/map.vlt | cut -d\" \" -f1)\" = 55b1008d4c4cac5202ae6f83c0d03ba06e40f46b6b7b01fb0e4e6921cf591ef5 && test \"$(git diff --name-only)\" = src/map.vlt"
     }
   ]
 }

@@ -23,6 +23,34 @@
       "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
       "prompt": "Search the web for the id_effect crate on crates.io and tell me the URL of its source repository. Reply with the URL only.",
       "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qi \"github.com/Industrial/id_effect\""
+    },
+    {
+      "id": "search-searxng-port",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Find this with a web search first (no URL is given; do not guess one, do not answer from memory): what port does SearXNG's development server listen on by default, according to its documentation? Reply with the port number only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qw 8888"
+    },
+    {
+      "id": "search-effect-org",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Find this with a web search first (no URL is given; do not guess one, do not answer from memory): what is the name of the GitHub organization that hosts the Effect TypeScript library (effect.website)? Reply with the organization name only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qi effect-ts"
+    },
+    {
+      "id": "search-nixos-2505",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Find this with a web search first (no URL is given; do not guess one, do not answer from memory): what is the code name of the NixOS 25.05 release? Reply with the code name only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qi warbler"
+    },
+    {
+      "id": "search-helix-license",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Find this with a web search first (no URL is given; do not guess one, do not answer from memory): under which license is the Helix text editor (helix-editor) published? Reply with the SPDX identifier only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qi MPL-2.0"
     }
   ]
 }
