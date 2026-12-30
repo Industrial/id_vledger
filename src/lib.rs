@@ -32,4 +32,6 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(time, transcript, stats, render, cli, ports, app, live);
+voltaic!(
+    time, transcript, stats, replay, render, cli, ports, app, live
+);
