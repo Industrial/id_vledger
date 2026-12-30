@@ -1,0 +1,623 @@
+-- `vledger replay` (pure): an A/B of two Claude Code configurations on the
+-- same tasks. A suite and two configurations in, the sessions to run out; each
+-- session's stream back in, scored with the transcript accounting; and the
+-- verdicts per task and for the suite, on medians, against a noise band taken
+-- from the repeated runs.
+--
+-- A session is `claude -p PROMPT --output-format stream-json` in a fresh git
+-- worktree of the task's repository at its pinned commit, with the user's
+-- settings, CLAUDE.md and MCP servers left out (`--setting-sources project
+-- --strict-mcp-config`), so the two sides differ only by their configuration.
+-- Its stdout lines come back stamped with the time each arrived, so
+-- `transcript::parse` reads them as a transcript (tool calls); the exact usage
+-- and cost are the session's own `result` line.
+
+import std::collections::BTreeMap
+
+import serde_json::Value
+
+import crate::stats::{Verdict, dist, side}
+import crate::time::stamp
+import crate::transcript::{Source, parse}
+
+-- One task: a prompt, run in `repo` at `commit`; `check` (sh, in the worktree,
+-- with $VLEDGER_STREAM the session's stream) exits 0 when the task is done.
+@derive Debug Clone PartialEq Eq
+pub data Task
+  pub id     String
+  pub repo   String
+  pub commit String
+  pub prompt String
+  pub check  String
+
+@derive Debug Clone PartialEq Eq
+pub data Suite
+  pub name   String
+  pub model  String
+  pub effort (Option String)
+  pub tasks  (Vec Task)
+
+-- One side: extra claude arguments (`--tools`, `--disallowedTools`, ...), the
+-- MCP configuration and a settings fragment, both as JSON text.
+@derive Debug Clone PartialEq Eq
+pub data Config
+  pub name     String
+  pub args     (Vec String)
+  pub mcp      String
+  pub settings (Option String)
+
+-- Where the worktrees go, which claude runs, how many runs a side, which
+-- tasks (none: every task of the suite).
+@derive Debug Clone PartialEq Eq
+pub data Plan
+  pub work   String
+  pub claude String
+  pub runs   u64
+  pub tasks  (Vec String)
+
+-- One session to run: sh `setup`, then `argv` in `dir`, then sh `check` in
+-- `dir`, then sh `cleanup`.
+@derive Debug Clone PartialEq Eq
+pub data Job
+  pub task      String
+  pub candidate bool
+  pub run       u64
+  pub dir       String
+  pub setup     String
+  pub argv      (Vec String)
+  pub check     String
+  pub cleanup   String
+
+-- What a session gave: its stdout lines with the time each arrived (ms since
+-- 1970), its wall-clock time, whether the check passed, and why it did not run.
+@derive Debug Clone Default PartialEq Eq
+pub data Record
+  pub lines   (Vec (i64, String))
+  pub wall_ms u64
+  pub checked bool
+  pub error   (Option String)
+
+const NO_MCP : &str = "{{\"mcpServers\":{{}}}}"
+
+len_of : usize -> u64
+len_of n = (u64::try_from n).unwrap_or u64::MAX
+
+json_of : &str -> &str -> Result Value String
+json_of what text = (serde_json::from_str text : Result Value serde_json::Error).map_err (\e -> "{what}: {e}")
+
+text_at : &Value -> &str -> Result String String
+text_at v key = (((v.get key).and_then (\s -> s.as_str ())).map (\s -> s.to_string ())).ok_or ("missing string \"{key}\"")
+
+task_of : &Value -> Result Task String
+task_of v =
+  Ok $ Task {
+    id = (text_at v "id")?,
+    repo = (text_at v "repo")?,
+    commit = (text_at v "commit")?,
+    prompt = (text_at v "prompt")?,
+    check = (text_at v "check")?,
+  }
+
+-- `{"name", "model", "effort"?, "tasks": [{"id", "repo", "commit", "prompt", "check"}]}`.
+pub parse_suite : &str -> Result Suite String
+parse_suite text =
+  v      = (json_of "suite" text)?
+  name   = ((text_at (&v) "name").map_err (\e -> "suite: {e}"))?
+  model  = ((text_at (&v) "model").map_err (\e -> "suite: {e}"))?
+  effort = (text_at (&v) "effort").ok ()
+  empty  = Vec::new () : Vec Value
+  list   = ((v.get "tasks").and_then (\t -> t.as_array ())).unwrap_or (&empty)
+  mut tasks = Vec::new () : Vec Task
+  mut it = list.iter ()
+  loop
+    Some t = it.next () else break
+    n   = tasks.len () + 1
+    one = (task_of t).map_err (\e -> "suite: task {n}: {e}")
+    tasks.push (one?)
+  | tasks.is_empty () = Err ("suite: no tasks".to_string ())
+  | _                 =
+    Ok $ Suite {
+      name,
+      model,
+      effort,
+      tasks,
+    }
+
+-- `{"name", "args"?: [...], "mcp"?: {...}, "settings"?: {...}}`.
+pub parse_config : &str -> Result Config String
+parse_config text =
+  v     = (json_of "config" text)?
+  name  = ((text_at (&v) "name").map_err (\e -> "config: {e}"))?
+  empty = Vec::new () : Vec Value
+  raw   = ((v.get "args").and_then (\a -> a.as_array ())).unwrap_or (&empty)
+  args  = (raw.iter ().filter_map (\a -> (a.as_str ()).map (\s -> s.to_string ()))).collect () : Vec String
+  | args.len () != raw.len () = Err "config {name}: args must be strings"
+  | _                         =
+    Ok $ Config {
+      name,
+      args,
+      mcp = (v.get "mcp").map_or (NO_MCP.to_string ()) (\m -> m.to_string ()),
+      settings = (v.get "settings").map (\s -> s.to_string ()),
+    }
+
+-- A word for sh, single-quoted.
+pub quote : &str -> String
+quote s =
+  inner = s.replace "'" "'\\''"
+  "'{inner}'"
+
+safe : char -> char
+safe c =
+  | c.is_ascii_alphanumeric () = c
+  | _                          = '-'
+
+slug : &str -> String
+slug s = (s.chars ().map safe).collect ()
+
+-- Every session of the A/B: each run of each task on both sides, A first on
+-- odd runs and B first on even ones (so neither side always goes first).
+pub jobs : &Suite -> &Config -> &Config -> &Plan -> Vec Job
+jobs suite a b plan =
+  chosen = (suite.tasks.iter ().filter (\t -> plan.tasks.is_empty () || plan.tasks.contains (&t.id))).collect () : Vec (&Task)
+  mut out = Vec::new () : Vec Job
+  mut n = 1 : u64
+  loop
+    | n > plan.runs =
+      break
+    first = n.is_multiple_of 2
+    mut it = chosen.iter ()
+    loop
+      Some t = it.next () else break
+      out.push $ job_of suite t a b first plan n
+      out.push $ job_of suite t a b (!first) plan n
+    n += 1
+  out
+
+-- One session: a worktree of the task's repository at its commit (from a
+-- clone kept under `work/repos`, one lock a repository), claude in it, the
+-- check, and the worktree removed.
+job_of : &Suite -> &Task -> &Config -> &Config -> bool -> &Plan -> u64 -> Job
+job_of suite task a b candidate plan n =
+  config =
+    | candidate = b
+    | _         = a
+  letter =
+    | candidate = "b"
+    | _         = "a"
+  dir   = "{plan.work}/runs/{task.id}-{letter}{n}"
+  cache = "{plan.work}/repos/{slug (&task.repo)}"
+  qw    = quote (&plan.work)
+  qd    = quote (&dir)
+  qc    = quote (&cache)
+  ql    = quote (&"{cache}.lock")
+  qr    = quote (&task.repo)
+  qk    = quote (&task.commit)
+  setup = "set -e; mkdir -p {qw}/repos {qw}/runs; exec 9>{ql}; flock 9; [ -d {qc} ] || git clone --quiet --no-checkout {qr} {qc}; git -C {qc} cat-file -e {qk} 2>/dev/null || git -C {qc} fetch --quiet origin; rm -rf {qd}; git -C {qc} worktree prune; git -C {qc} worktree add --quiet --detach {qd} {qk}"
+  fixed = [plan.claude.as_str (), "-p", task.prompt.as_str (), "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", config.mcp.as_str (), "--permission-mode", "bypassPermissions", "--model", suite.model.as_str ()]
+  mut argv = (fixed.iter ().map (\s -> s.to_string ())).collect () : Vec String
+  argv.extend (suite.effort.iter ().flat_map (\e -> ["--effort".to_string (), e.clone ()]))
+  argv.extend (config.settings.iter ().flat_map (\s -> ["--settings".to_string (), s.clone ()]))
+  argv.extend (config.args.iter ().cloned ())
+  Job {
+    task = task.id.clone (),
+    candidate,
+    run = n,
+    dir,
+    setup,
+    argv,
+    check = task.check.clone (),
+    cleanup = "exec 9>{ql}; flock 9; git -C {qc} worktree remove --force {qd}",
+  }
+
+-- How one session did. `tokens` and `cost` are exact (the session's `result`
+-- line: input + cache read + cache creation + output, over every model);
+-- `ms` is wall-clock; `calls` and `tools` count tool calls.
+@derive Debug Clone PartialEq
+pub data Score
+  pub ok     bool
+  pub tokens u64
+  pub cost   f64
+  pub ms     u64
+  pub calls  u64
+  pub turns  u64
+  pub tools  (Vec (String, u64))
+
+-- The stream as a transcript: each JSON line gets the time it arrived as its
+-- `timestamp`, written last so that it wins over one the line had.
+pub stamped : &[(i64, String)] -> String
+stamped lines =
+  mut out = String::new ()
+  mut it = lines.iter ()
+  loop
+    Some (at, line) = it.next () else break
+    | line.ends_with '}' =
+      body = &line[0..line.len () - 1]
+      out.push_str (&"{body},\"timestamp\":\"{stamp (*at)}\"}}\n")
+  out
+
+num : &Value -> &str -> u64
+num v key = ((v.get key).and_then (\n -> n.as_u64 ())).unwrap_or 0
+
+model_tokens : &Value -> u64
+model_tokens u = num u "inputTokens" + num u "outputTokens" + num u "cacheReadInputTokens" + num u "cacheCreationInputTokens"
+
+-- The session's own totals, from its last `result` line: tokens over every
+-- model, cost in USD, turns, and whether it ended in success.
+totals : &[(i64, String)] -> Option (u64, f64, u64, bool)
+totals lines =
+  last   = (lines.iter ().rev ().find (\l -> l.1.contains "\"type\":\"result\""))?
+  v      = ((serde_json::from_str (&last.1) : Result Value serde_json::Error).ok ())?
+  models = (v.get "modelUsage").and_then (\m -> m.as_object ())
+  tokens = models.map_or 0 (\m -> (m.values ().map model_tokens).sum ())
+  cost   = ((v.get "total_cost_usd").and_then (\c -> c.as_f64 ())).unwrap_or 0.0
+  done   = (v.get "subtype").and_then (\s -> s.as_str ()) == Some "success" && (v.get "is_error").and_then (\e -> e.as_bool ()) != Some true
+  Some (tokens, cost, num (&v) "num_turns", done)
+
+-- A session's score. Without a `result` line (the session died) the tokens
+-- are the turns' usage as the stream showed it, and it did not succeed.
+pub score : &Record -> Score
+score r =
+  src = Source {
+    path = "replay".to_string (),
+    project = String::new (),
+    subagent = false,
+    modified = 0,
+  }
+  parsed = parse (&src) (&stamped (&r.lines))
+  mut tools = BTreeMap::new () : BTreeMap String u64
+  mut it = parsed.calls.iter ()
+  loop
+    Some c = it.next () else break
+    k = (tools.get (&c.tool)).copied ().unwrap_or 0
+    tools.insert (c.tool.clone ()) (k + 1)
+  seen = (parsed.turns.iter ().map (\t -> t.usage.input + t.usage.cache_read + t.usage.cache_creation + t.usage.output)).sum () : u64
+  (tokens, cost, turns, done) = (totals (&r.lines)).unwrap_or ((seen, 0.0, len_of (parsed.turns.len ()), false))
+  Score {
+    ok = done && r.checked && r.error.is_none (),
+    tokens,
+    cost,
+    ms = r.wall_ms,
+    calls = len_of $ parsed.calls.len (),
+    turns,
+    tools = tools.into_iter ().collect (),
+  }
+
+-- One measure of the A/B: the medians, B against A in tenths of a percent,
+-- the noise band in percent, and the verdict.
+@derive Debug Clone PartialEq Eq
+pub data Measure
+  pub a       u64
+  pub b       u64
+  pub delta   (Option i64)
+  pub band    u64
+  pub verdict Verdict
+
+-- Half the range of some values as a percentage of their median, rounded up
+-- (0 for fewer than two values, or a median of 0).
+pub spread : &[u64] -> u64
+spread values =
+  mid = (dist (values.to_vec ())).p50
+  lo  = (values.iter ().min ()).copied ().unwrap_or 0
+  hi  = (values.iter ().max ()).copied ().unwrap_or 0
+  | values.len () < 2 || mid == 0 = 0
+  | _                             = (u64::try_from ((u128::from (hi - lo) * 100).div_ceil (u128::from mid * 2))).unwrap_or u64::MAX
+
+-- B's runs against A's, on medians. The band is the widest of `floor` and
+-- each side's spread; fewer than two runs on a side is unknown.
+pub measure : &[u64] -> &[u64] -> u64 -> Measure
+measure a b floor =
+  wide = (spread a).max (spread b)
+  band = floor.max wide
+  ma   = (dist (a.to_vec ())).p50
+  mb   = (dist (b.to_vec ())).p50
+  s    = side ma mb band (a.len () >= 2 && b.len () >= 2)
+  Measure {
+    a = ma,
+    b = mb,
+    delta = s.delta,
+    band,
+    verdict = s.verdict,
+  }
+
+-- The suite's measure: the sums of the tasks' medians, against the tasks'
+-- bands averaged with A's medians as weights (at least `floor`); unknown when
+-- any task is.
+pub overall : &[&Measure] -> u64 -> Measure
+overall ms floor =
+  a        = (ms.iter ().map (\m -> m.a)).sum () : u64
+  b        = (ms.iter ().map (\m -> m.b)).sum () : u64
+  weighted = (ms.iter ().map (\m -> u128::from m.band * u128::from m.a)).sum () : u128
+  mean =
+    | a == 0 = 0
+    | _      = (u64::try_from (weighted / u128::from a)).unwrap_or u64::MAX
+  band  = floor.max mean
+  known = !ms.is_empty () && ms.iter ().all (\m -> m.verdict != Verdict::Unknown)
+  s     = side a b band known
+  Measure {
+    a,
+    b,
+    delta = s.delta,
+    band,
+    verdict = s.verdict,
+  }
+
+-- One task's line of the table (or the suite's, `(all)`): tokens and time
+-- measured; median tool calls, successes, runs and cost (USD) per side.
+@derive Debug Clone PartialEq
+pub data Row
+  pub task   String
+  pub tokens Measure
+  pub time   Measure
+  pub calls  (u64, u64)
+  pub ok     (u64, u64)
+  pub runs   (u64, u64)
+  pub cost   (f64, f64)
+
+-- Tool calls by tool, sorted by name.
+pub type Tally = Vec (String, u64)
+
+@derive Debug Clone PartialEq
+pub data Table
+  pub suite   String
+  pub a       String
+  pub b       String
+  pub band    u64
+  pub rows    (Vec Row)
+  pub total   Row
+  pub success Verdict
+  pub tools   (Tally, Tally)
+
+tokens_of : &[&Score] -> Vec u64
+tokens_of xs = (xs.iter ().map (\s -> s.tokens)).collect ()
+
+ms_of : &[&Score] -> Vec u64
+ms_of xs = (xs.iter ().map (\s -> s.ms)).collect ()
+
+calls_of : &[&Score] -> u64
+calls_of xs = (dist ((xs.iter ().map (\s -> s.calls)).collect ())).p50
+
+oks : &[&Score] -> u64
+oks xs = len_of $ (xs.iter ().filter (\s -> s.ok)).count ()
+
+cost_of : &[&Score] -> f64
+cost_of xs = (xs.iter ().map (\s -> s.cost)).sum ()
+
+row_of : String -> &[&Score] -> &[&Score] -> u64 -> Row
+row_of task a b floor =
+  Row {
+    task,
+    tokens = measure (&tokens_of a) (&tokens_of b) floor,
+    time = measure (&ms_of a) (&ms_of b) floor,
+    calls = (calls_of a, calls_of b),
+    ok = (oks a, oks b),
+    runs = (len_of (a.len ()), len_of (b.len ())),
+    cost = (cost_of a, cost_of b),
+  }
+
+-- The scores of one task on one side.
+side_of : given <'a> &'a [(Job, Score)] -> &str -> bool -> Vec (&'a Score)
+side_of results task candidate = ((results.iter ().filter (\r -> r.0.task == task && r.0.candidate == candidate)).map (\r -> &r.1)).collect ()
+
+-- Tool calls by tool over every session of one side.
+tally : &[(Job, Score)] -> bool -> Tally
+tally results candidate =
+  mut out = BTreeMap::new () : BTreeMap String u64
+  mut it = (results.iter ().filter (\r -> r.0.candidate == candidate)).flat_map (\r -> r.1.tools.iter ())
+  loop
+    Some (name, n) = it.next () else break
+    k = (out.get name).copied ().unwrap_or 0
+    out.insert (name.clone ()) (k + n)
+  out.into_iter ().collect ()
+
+-- The A/B over every session's score, task by task in the suite's order.
+pub table : &Suite -> &Config -> &Config -> u64 -> &[(Job, Score)] -> Table
+table suite a b floor results =
+  mut rows = Vec::new () : Vec Row
+  mut it = suite.tasks.iter ()
+  loop
+    Some t = it.next () else break
+    sa = side_of results (&t.id) false
+    sb = side_of results (&t.id) true
+    | !sa.is_empty () || !sb.is_empty () = rows.push $ row_of (t.id.clone ()) (&sa) (&sb) floor
+  tok = (rows.iter ().map (\r -> &r.tokens)).collect () : Vec (&Measure)
+  tim = (rows.iter ().map (\r -> &r.time)).collect () : Vec (&Measure)
+  total = Row {
+    task = "(all)".to_string (),
+    tokens = overall (&tok) floor,
+    time = overall (&tim) floor,
+    calls = ((rows.iter ().map (\r -> r.calls.0)).sum (), (rows.iter ().map (\r -> r.calls.1)).sum ()),
+    ok = ((rows.iter ().map (\r -> r.ok.0)).sum (), (rows.iter ().map (\r -> r.ok.1)).sum ()),
+    runs = ((rows.iter ().map (\r -> r.runs.0)).sum (), (rows.iter ().map (\r -> r.runs.1)).sum ()),
+    cost = ((rows.iter ().map (\r -> r.cost.0)).sum (), (rows.iter ().map (\r -> r.cost.1)).sum ()),
+  }
+  success =
+    | total.ok.1 < total.ok.0 = Verdict::Worse
+    | total.ok.1 > total.ok.0 = Verdict::Better
+    | _                       = Verdict::Same
+  Table {
+    suite = suite.name.clone (),
+    a = a.name.clone (),
+    b = b.name.clone (),
+    band = floor,
+    rows,
+    total,
+    success,
+    tools = (tally results false, tally results true),
+  }
+
+-- Whether the candidate is worse for the suite: tokens, time or successes.
+pub worse_table : &Table -> bool
+worse_table t = t.total.tokens.verdict == Verdict::Worse || t.total.time.verdict == Verdict::Worse || t.success == Verdict::Worse
+
+-- A session's stream for tests: one Read call answered after `ms / 2`, a
+-- second turn, and a `result` line with `tokens - 5` input and 5 output tokens.
+@cfg test
+pub stream_of : u64 -> u64 -> Vec (i64, String)
+stream_of tokens ms =
+  t0   = 1798618500000 : i64
+  half = t0 + (i64::try_from (ms / 2)).unwrap_or 0
+  end  = t0 + (i64::try_from ms).unwrap_or 0
+  input = tokens - 5
+  [
+    (t0, "{{\"type\":\"system\",\"subtype\":\"init\"}}".to_string ()),
+    (t0, "{{\"type\":\"assistant\",\"message\":{{\"id\":\"m1\",\"model\":\"x\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{{\"file_path\":\"a\"}}}}],\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}".to_string ()),
+    (half, "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"hello\"}}]}},\"timestamp\":\"2020-01-01T00:00:00Z\"}}".to_string ()),
+    (end, "{{\"type\":\"assistant\",\"message\":{{\"id\":\"m2\",\"model\":\"x\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}],\"usage\":{{\"input_tokens\":30,\"output_tokens\":7}}}}}}".to_string ()),
+    (end, "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":2,\"total_cost_usd\":0.25,\"modelUsage\":{{\"x\":{{\"inputTokens\":{input},\"outputTokens\":5,\"cacheReadInputTokens\":0,\"cacheCreationInputTokens\":0}}}}}}".to_string ()),
+    (end, "not json".to_string ()),
+  ].to_vec ()
+
+@cfg test
+pub const SUITE : &str = "{{\"name\":\"s\",\"model\":\"opus\",\"effort\":\"low\",\"tasks\":[{{\"id\":\"t1\",\"repo\":\"https://x/r.git\",\"commit\":\"c1\",\"prompt\":\"it's p\",\"check\":\"true\"}},{{\"id\":\"t2\",\"repo\":\"/r\",\"commit\":\"c2\",\"prompt\":\"q\",\"check\":\"false\"}}]}}"
+
+@cfg test
+pub const CONFIG_B : &str = "{{\"name\":\"cand\",\"args\":[\"--tools\",\"Bash\"],\"mcp\":{{\"mcpServers\":{{\"v\":{{\"command\":\"v\"}}}}}},\"settings\":{{\"x\":1}}}}"
+
+@cfg test
+plan_of : u64 -> Plan
+plan_of runs = Plan {
+  work = "/w".to_string (),
+  claude = "claude".to_string (),
+  runs,
+  tasks = Vec::new (),
+}
+
+-- B costs twice A's tokens; B fails t2's check.
+@cfg test
+scored_of : &Job -> (Job, Score)
+scored_of j =
+  r = Record {
+    lines = stream_of (100 + 100 * u64::from j.candidate) 1000,
+    wall_ms = 1000,
+    checked = j.task == "t1" || !j.candidate,
+    error = None,
+  }
+  (j.clone (), score (&r))
+
+test "a suite and a config from JSON"
+  s = (parse_suite SUITE).expect "suite"
+  assert_eq! \-> (s.name.as_str (), s.model.as_str (), s.effort.clone (), s.tasks.len ()) \-> ("s", "opus", Some ("low".to_string ()), 2)
+  assert_eq! \-> s.tasks[1] \-> Task {
+    id = "t2".to_string (),
+    repo = "/r".to_string (),
+    commit = "c2".to_string (),
+    prompt = "q".to_string (),
+    check = "false".to_string (),
+  }
+  b = (parse_config CONFIG_B).expect "config"
+  assert_eq! \-> (b.name.as_str (), b.args.clone (), b.mcp.as_str (), b.settings.clone ()) \-> ("cand", ["--tools".to_string (), "Bash".to_string ()].to_vec (), "{{\"mcpServers\":{{\"v\":{{\"command\":\"v\"}}}}}}", Some ("{{\"x\":1}}".to_string ()))
+  a = (parse_config "{{\"name\":\"base\"}}").expect "config"
+  assert_eq! \-> (a.args.len (), a.mcp.as_str (), a.settings) \-> (0, NO_MCP, None)
+
+test "what a suite or a config cannot be"
+  assert! \-> (parse_suite "nope").is_err_and (\e -> e.starts_with "suite: ")
+  assert_eq! \-> parse_suite "{{\"model\":\"m\"}}" \-> Err ("suite: missing string \"name\"".to_string ())
+  assert_eq! \-> parse_suite "{{\"name\":\"n\"}}" \-> Err ("suite: missing string \"model\"".to_string ())
+  assert_eq! \-> parse_suite "{{\"name\":\"n\",\"model\":\"m\"}}" \-> Err ("suite: no tasks".to_string ())
+  assert_eq! \-> parse_suite "{{\"name\":\"n\",\"model\":\"m\",\"tasks\":[{{\"id\":\"a\"}}]}}" \-> Err ("suite: task 1: missing string \"repo\"".to_string ())
+  assert! \-> (parse_config "[").is_err_and (\e -> e.starts_with "config: ")
+  assert_eq! \-> parse_config "{{}}" \-> Err ("config: missing string \"name\"".to_string ())
+  assert_eq! \-> parse_config "{{\"name\":\"n\",\"args\":[1]}}" \-> Err ("config n: args must be strings".to_string ())
+
+test "the sessions: every run of every task on both sides, alternating who goes first"
+  s = (parse_suite SUITE).expect "suite"
+  a = (parse_config "{{\"name\":\"base\"}}").expect "a"
+  b = (parse_config CONFIG_B).expect "b"
+  all = jobs (&s) (&a) (&b) (&plan_of 2)
+  order = (all.iter ().map (\j -> (j.task.as_str (), j.candidate, j.run))).collect () : Vec (&str, bool, u64)
+  assert_eq! \-> order \-> [("t1", false, 1), ("t1", true, 1), ("t2", false, 1), ("t2", true, 1), ("t1", true, 2), ("t1", false, 2), ("t2", true, 2), ("t2", false, 2)].to_vec ()
+  j = &all[1]
+  assert_eq! \-> j.dir \-> "/w/runs/t1-b1"
+  assert_eq! \-> j.check \-> "true"
+  assert! \-> j.setup.contains "git clone --quiet --no-checkout 'https://x/r.git' '/w/repos/https---x-r-git'" \-> "{j.setup}"
+  assert! \-> j.setup.ends_with "worktree add --quiet --detach '/w/runs/t1-b1' 'c1'" \-> "{j.setup}"
+  assert_eq! \-> j.cleanup \-> "exec 9>'/w/repos/https---x-r-git.lock'; flock 9; git -C '/w/repos/https---x-r-git' worktree remove --force '/w/runs/t1-b1'"
+  want = ["claude", "-p", "it's p", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", "{{\"mcpServers\":{{\"v\":{{\"command\":\"v\"}}}}}}", "--permission-mode", "bypassPermissions", "--model", "opus", "--effort", "low", "--settings", "{{\"x\":1}}", "--tools", "Bash"]
+  wanted = (want.iter ().map (\w -> w.to_string ())).collect () : Vec String
+  assert_eq! \-> j.argv \-> wanted
+  assert_eq! \-> all[0].argv.len () \-> 18
+  mut only = plan_of 1
+  only.tasks := ["t2".to_string ()].to_vec ()
+  assert_eq! \-> (jobs (&s) (&a) (&b) (&only)).len () \-> 2
+  assert_eq! \-> quote "it's" \-> "'it'\\''s'"
+
+test "a stream, stamped and scored"
+  r = Record {
+    lines = stream_of 100 2000,
+    wall_ms = 2500,
+    checked = true,
+    error = None,
+  }
+  text = stamped (&r.lines)
+  assert_eq! \-> text.lines ().count () \-> 5
+  assert! \-> text.contains "\"timestamp\":\"2020-01-01T00:00:00Z\",\"timestamp\":\"2026-12-30T08:15:01.000Z\"}}" \-> "{text}"
+  assert_eq! \-> score (&r) \-> Score {
+    ok = true,
+    tokens = 100,
+    cost = 0.25,
+    ms = 2500,
+    calls = 1,
+    turns = 2,
+    tools = [("Read".to_string (), 1)].to_vec (),
+  }
+  mut failed = r.clone ()
+  failed.checked := false
+  assert! \-> !(score (&failed)).ok
+  mut died = r.clone ()
+  died.lines.truncate 4
+  died.error := Some ("gone".to_string ())
+  d = score (&died)
+  assert_eq! \-> (d.ok, d.tokens, d.cost, d.turns) \-> (false, 52, 0.0, 2)
+  mut odd = r.clone ()
+  odd.lines[4] := (0, "{{\"type\":\"result\",\"subtype\":\"error_max_turns\"}}".to_string ())
+  o = score (&odd)
+  assert_eq! \-> (o.ok, o.tokens, o.turns) \-> (false, 0, 0)
+  mut bad = r.clone ()
+  bad.lines[4] := (0, "{{\"type\":\"result\", oops".to_string ())
+  assert_eq! \-> (score (&bad)).tokens \-> 52
+
+test "spread, measures and the noise band"
+  assert_eq! \-> (spread (&[]), spread (&[5]), spread (&[0, 0]), spread (&[90, 100, 110]), spread (&[100, 101])) \-> (0, 0, 0, 10, 1)
+  m = measure (&[100, 100, 100]) (&[80, 80, 81]) 10
+  assert_eq! \-> m \-> Measure {
+    a = 100,
+    b = 80,
+    delta = Some (-200),
+    band = 10,
+    verdict = Verdict::Better,
+  }
+  noisy = measure (&[100, 50, 150]) (&[120, 120, 120]) 10
+  assert_eq! \-> (noisy.band, noisy.verdict) \-> (50, Verdict::Same)
+  assert_eq! \-> (measure (&[1]) (&[2]) 10).verdict \-> Verdict::Unknown
+  all = overall (&[&m, &noisy]) 10
+  assert_eq! \-> (all.a, all.b, all.band, all.verdict) \-> (200, 200, 30, Verdict::Same)
+  none = overall (&[]) 10
+  assert_eq! \-> (none.band, none.verdict) \-> (10, Verdict::Unknown)
+
+test "the table: per task, the suite, successes and tools"
+  s = (parse_suite SUITE).expect "suite"
+  a = (parse_config "{{\"name\":\"base\"}}").expect "a"
+  b = (parse_config CONFIG_B).expect "b"
+  all = jobs (&s) (&a) (&b) (&plan_of 2)
+  scored = (all.iter ().map scored_of).collect () : Vec (Job, Score)
+  t = table (&s) (&a) (&b) 10 (&scored)
+  assert_eq! \-> (t.suite.as_str (), t.a.as_str (), t.b.as_str (), t.rows.len ()) \-> ("s", "base", "cand", 2)
+  r = &t.rows[0]
+  assert_eq! \-> (r.tokens.a, r.tokens.b, r.tokens.verdict, r.time.verdict, r.calls, r.ok, r.runs, r.cost) \-> (100, 200, Verdict::Worse, Verdict::Same, (1, 1), (2, 2), (2, 2), (0.5, 0.5))
+  assert_eq! \-> (t.total.task.as_str (), t.total.tokens.a, t.total.ok, t.total.runs, t.success) \-> ("(all)", 200, (4, 2), (4, 4), Verdict::Worse)
+  assert_eq! \-> t.tools \-> ([("Read".to_string (), 4)].to_vec (), [("Read".to_string (), 4)].to_vec ())
+  assert! \-> worse_table (&t)
+  mut fine = t.clone ()
+  fine.total.tokens.verdict := Verdict::Same
+  fine.success := Verdict::Better
+  assert! \-> !(worse_table (&fine))
+  mut slow = fine.clone ()
+  slow.total.time.verdict := Verdict::Worse
+  assert! \-> worse_table (&slow)
+  only_a = (scored.iter ().filter (\x -> !x.0.candidate)).cloned ().collect () : Vec (Job, Score)
+  ta = table (&s) (&a) (&b) 10 (&only_a)
+  assert_eq! \-> (ta.rows.len (), ta.total.tokens.verdict, ta.success) \-> (2, Verdict::Unknown, Verdict::Worse)
+  mut more = scored.clone ()
+  more.retain (\x -> x.0.candidate)
+  tb = table (&s) (&a) (&b) 10 (&more)
+  assert_eq! \-> tb.success \-> Verdict::Better

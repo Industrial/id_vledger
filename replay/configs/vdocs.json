@@ -1,0 +1,17 @@
+{
+  "name": "vdocs",
+  "args": [
+    "--tools",
+    "Read,Glob,Grep"
+  ],
+  "mcp": {
+    "mcpServers": {
+      "vdocs": {
+        "command": "vdocs",
+        "args": [
+          "mcp"
+        ]
+      }
+    }
+  }
+}

@@ -11,7 +11,7 @@ in
     inherit (manifest) version;
     src = lib.fileset.toSource {
       root = ../.;
-      fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src ../tests];
+      fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src ../tests ../replay];
     };
     cargoLock.lockFile = ../Cargo.lock;
     # The tests are the Voltaic `test` blocks and the binary itself (tests/vlt/cli.vlt).

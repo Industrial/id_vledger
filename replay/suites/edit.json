@@ -1,0 +1,35 @@
+{
+  "name": "edit",
+  "model": "opus",
+  "effort": "low",
+  "tasks": [
+    {
+      "id": "jobs-timeout-90",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "In src/jobs.vlt change DEFAULT_TIMEOUT from 120 to 90 seconds. Change nothing else, do not build or test.",
+      "check": "grep -q \"pub const DEFAULT_TIMEOUT : u64 = 90\" src/jobs.vlt && git diff --numstat | awk '{a+=$1; d+=$2} END {exit !(a==1 && d==1)}'"
+    },
+    {
+      "id": "rename-shown-defs",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "Rename the constant SHOWN_DEFS to SHOWN_DEFINITIONS everywhere it appears under src/. Change nothing else, do not build or test.",
+      "check": "! grep -rqw SHOWN_DEFS src && grep -q \"SHOWN_DEFINITIONS : usize = 6\" src/map.vlt && test \"$(git diff --name-only | wc -l)\" -ge 1"
+    },
+    {
+      "id": "readers-zcat",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "In src/command.vlt add \"zcat\" to the READERS list, right after \"cat\". Change nothing else, do not build or test.",
+      "check": "grep -q \"\\\"cat\\\", \\\"zcat\\\", \\\"head\\\"\" src/command.vlt && git diff --numstat | awk '{a+=$1; d+=$2} END {exit !(a==1 && d==1)}'"
+    },
+    {
+      "id": "dedup-two-weeks",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "In src/dedup.vlt, KEEP_SECS is one week. Make it two weeks (and fix its comment if the comment states the duration). Do not build or test.",
+      "check": "grep -q \"KEEP_SECS : u64 = 1209600\" src/dedup.vlt && test \"$(git diff --name-only)\" = src/dedup.vlt"
+    }
+  ]
+}

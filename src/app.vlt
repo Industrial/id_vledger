@@ -3,11 +3,14 @@
 -- parallel, one fiber a file), print and set the exit status, so the tests
 -- below run the whole program on in-memory capabilities.
 
-import id_effect::{Concurrency, Effect, Need, Never, for_each_par, need, succeed}
+import std::time::Duration
 
-import crate::cli::{Command, USAGE, parse_args}
-import crate::ports::{AppEnv, Exit, Stderr, Stdout, Store}
-import crate::render::{compare_json, compare_text, report_json, report_text}
+import id_effect::{Concurrency, Effect, Need, Never, Schedule, fail, for_each_par, need, succeed}
+
+import crate::cli::{Command, Replay, USAGE, parse_args}
+import crate::ports::{AppEnv, Exit, Runner, Stderr, Stdout, Store}
+import crate::render::{compare_json, compare_text, progress, replay_json, replay_text, report_json, report_text}
+import crate::replay::{Config, Job, Plan, Record, Score, Suite, jobs, parse_config, parse_suite, score, table, worse_table}
 import crate::stats::{Corpus, compare, corpus, report, worse}
 import crate::transcript::{Parsed, Source, parse}
 
@@ -124,13 +127,119 @@ finish o =
   error = o.error
   ((say o.output).flat_map (move \_ -> warn error)).flat_map (move \_ -> exit_with code)
 
+readable : &[Option String] -> usize -> &str -> Result String Outcome
+readable texts i path = ((texts.get i).cloned ().flatten ()).ok_or_else (\-> failed "vledger: cannot read {path}\n" 1)
+
+-- What a replay needs from its three files (suite, A, B): the suite, both
+-- configurations and the sessions; or the answer when one will not do.
+pub prepared : &Replay -> &str -> &[Option String] -> Result (Suite, Config, Config, Vec Job) Outcome
+prepared r work texts =
+  suite_text = (readable texts 0 (&r.suite))?
+  a_text     = (readable texts 1 (&r.a))?
+  b_text     = (readable texts 2 (&r.b))?
+  suite = ((parse_suite (&suite_text)).map_err (\e -> failed "vledger: {r.suite}: {e}\n" 1))?
+  a     = ((parse_config (&a_text)).map_err (\e -> failed "vledger: {r.a}: {e}\n" 1))?
+  b     = ((parse_config (&b_text)).map_err (\e -> failed "vledger: {r.b}: {e}\n" 1))?
+  plan = Plan {
+    work = r.work.clone ().unwrap_or (work.to_string ()),
+    claude = r.claude.clone (),
+    runs = r.runs,
+    tasks = r.tasks.clone (),
+  }
+  all   = jobs (&suite) (&a) (&b) (&plan)
+  names = r.tasks.join ", "
+  | all.is_empty () = Err $ failed "vledger: no task named {names} in {r.suite}\n" 2
+  | _               = Ok (suite, a, b, all)
+
+-- The answer of a replay: the A/B table; exit 1 when B is worse.
+pub replayed : &Suite -> &Config -> &Config -> u64 -> bool -> &[(Job, Score)] -> Outcome
+replayed suite a b floor json results =
+  t = table suite a b floor results
+  text =
+    | json = replay_json (&t)
+    | _    = replay_text (&t)
+  code =
+    | worse_table (&t) = 1
+    | _                = 0
+  Outcome {
+    output = text,
+    error = String::new (),
+    code,
+  }
+
+-- At least `free` GB available, or a failure that says how much there was.
+roomy : u64 -> u64 -> Effect bool u64
+roomy gb free =
+  | gb >= free = succeed true
+  | _          = fail gb
+
+-- Room for one more session: `roomy`, asked again every `wait` seconds, 20
+-- times at most (false: still no room after that).
+gate : Runner -> u64 -> u64 -> Effect bool Never
+gate runner free wait =
+  ask = move \-> ((runner.inner.free_gb ()).widen ()).flat_map (move \gb -> roomy gb free)
+  Effect::retry_or_else ask ((Schedule::spaced (Duration::from_secs wait)).intersect (Schedule::recurs 20)) (\_ _ -> succeed false)
+
+-- The session, when there is room for it.
+attempt : Runner -> Job -> bool -> Effect Record Never
+attempt runner job room =
+  | room = runner.inner.run job
+  | _    =
+    succeed $ Record {
+      lines = Vec::new (),
+      wall_ms = 0,
+      checked = false,
+      error = Some ("not enough memory available".to_string ()),
+    }
+
+scored : Job -> Record -> Effect (Job, Score) Never AppEnv
+scored job record =
+  s    = score (&record)
+  line = progress (&job) (&s)
+  (warn line).map (move \_ -> (job, s))
+
+-- One session: the memory gate, the session, its score (said on stderr).
+session : Runner -> Job -> u64 -> u64 -> Effect (Job, Score) Never AppEnv
+session runner job free wait =
+  again = runner.clone ()
+  kept  = job.clone ()
+  (((gate runner free wait).flat_map (move \room -> attempt again kept room)).any_env ()).flat_map (move \record -> scored job record)
+
+sessions : Replay -> String -> Vec (Option String) -> Effect () Never AppEnv
+sessions r work texts =
+  ready = prepared (&r) (&work) (&texts)
+  | ready is Err o                 = finish o
+  | ready is Ok (suite, a, b, all) =
+    rn : Need Runner = need ()
+    free  = r.free
+    wait  = r.wait
+    floor = r.band
+    json  = r.json
+    width = (usize::try_from r.parallel).unwrap_or 1
+    rn.flat_map (move \x ->
+      runner = (*x).clone ()
+      (for_each_par all (move \j -> session (runner.clone ()) j free wait) (Concurrency::Bounded width)).flat_map (move \results -> finish (replayed (&suite) (&a) (&b) floor json (&results))))
+
+-- `vledger replay`: read the suite and both configurations, run every
+-- session (`parallel` at a time), and answer with the A/B table.
+replay : Replay -> String -> Effect () Never AppEnv
+replay r work =
+  st : Need Store = need ()
+  st.flat_map (move \s ->
+    store = (*s).clone ()
+    files = [r.suite.clone (), r.a.clone (), r.b.clone ()].to_vec ()
+    reads = (for_each_par files (move \p -> store.inner.read p) Concurrency::Sequential).any_env ()
+    reads.flat_map (move \texts -> sessions r work texts))
+
 -- The program: `args` without the program's name, `home` the default root,
--- `workers` how many files are read at once.
-pub program : Vec String -> String -> usize -> Effect () Never AppEnv
-program args home workers =
+-- `work` where replay's worktrees go by default, `workers` how many files are
+-- read at once.
+pub program : Vec String -> String -> String -> usize -> Effect () Never AppEnv
+program args home work workers =
   first = outcome (&args)
-  | first is Err now    = finish now
-  | first is Ok command =
+  | first is Err now                = finish now
+  | first is Ok (Command::Replay r) = replay r work
+  | first is Ok command             =
     (root, since) = scope (&command) home
     (load root since workers).flat_map (move \loaded -> finish (answer (&command) loaded))
 
@@ -144,10 +253,45 @@ import std::sync::{Arc, Mutex, PoisonError}
 import id_effect::{Layer, run_test, sync}
 
 @cfg test
-import crate::ports::{Exiting, Printer, Transcripts, env}
+import crate::ports::{Exiting, Printer, Sessions, Transcripts, env}
+
+@cfg test
+import crate::replay::{CONFIG_B, SUITE, stream_of}
 
 @cfg test
 import crate::transcript::fixture_text
+
+-- Sessions that need no Claude: B uses 90 tokens to A's 100 and takes 1.5 s
+-- to A's 1. Memory is `free`'s figures, one a question, then 64.
+@cfg test
+data Fake
+  free (Arc (Mutex (Vec u64)))
+
+@cfg test
+instance Sessions Fake
+  run : &Self -> Job -> Effect Record Never
+  run it job =
+    b = u64::from job.candidate
+    succeed $ Record {
+      lines = stream_of (100 - 10 * b) 1000,
+      wall_ms = 1000 + 500 * b,
+      checked = true,
+      error = None,
+    }
+  free_gb : &Self -> Effect u64 Never
+  free_gb it = succeed $ next_free (&it.free)
+
+@cfg test
+next_free : &Mutex (Vec u64) -> u64
+next_free cell =
+  mut held = cell.lock ().unwrap_or_else PoisonError::into_inner
+  | held.is_empty () = 64
+  | _                = held.remove 0
+
+-- A replay's files.
+@cfg test
+docs : Vec (String, String)
+docs = [("/s.json".to_string (), SUITE.to_string ()), ("/a.json".to_string (), "{{\"name\":\"base\"}}".to_string ()), ("/b.json".to_string (), CONFIG_B.to_string ()), ("/bad.json".to_string (), "[".to_string ())].to_vec ()
 
 @cfg test
 data Recorder
@@ -178,10 +322,12 @@ store_code cell code =
   *held := Some code
   ()
 
--- Files by path; a file with no text cannot be read. Only `/mem` can be listed.
+-- Files by path; a file with no text cannot be read. Only `/mem` can be listed;
+-- `docs` (a replay's suite and configurations) can only be read.
 @cfg test
 data Memory
   files (Vec (Source, Option String))
+  docs  (Vec (String, String))
 
 @cfg test
 instance Transcripts Memory
@@ -192,7 +338,9 @@ instance Transcripts Memory
       | _              = Err "cannot list {root}: no such directory"
     succeed listed
   read : &Self -> String -> Effect (Option String) Never
-  read it path = succeed $ ((it.files.iter ().find (\f -> f.0.path == path)).and_then (\f -> f.1.clone ()))
+  read it path =
+    doc = (it.docs.iter ().find (\d -> d.0 == path)).map (\d -> d.1.clone ())
+    succeed $ doc.or_else (\-> (it.files.iter ().find (\f -> f.0.path == path)).and_then (\f -> f.1.clone ()))
 
 @cfg test
 source : &str -> &str -> bool -> i64 -> Source
@@ -224,7 +372,12 @@ data Ran
 
 @cfg test
 ran : &[&str] -> Ran
-ran args =
+ran args = ran_with args (Vec::new ())
+
+-- A run whose sessions see `free` GB available, one figure a question (64 once they run out).
+@cfg test
+ran_with : &[&str] -> Vec u64 -> Ran
+ran_with args free =
   out  = Arc::new $ Mutex::new $ String::new ()
   err  = Arc::new $ Mutex::new $ String::new ()
   code = Arc::new $ Mutex::new None
@@ -246,10 +399,16 @@ ran args =
   files = Store {
     inner = Arc::new (Memory {
       files = fixtures (),
+      docs = docs (),
     }),
   }
-  layer = Layer::succeed $ env printed warned status files
-  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ()) ("/mem".to_string ()) 2).provide_layer layer
+  sessions = Runner {
+    inner = Arc::new (Fake {
+      free = Arc::new (Mutex::new free),
+    }),
+  }
+  layer = Layer::succeed $ env printed warned status files sessions
+  _exit = run_test $ (program ((args.iter ().map (\a -> a.to_string ())).collect ()) ("/mem".to_string ()) ("/work".to_string ()) 2).provide_layer layer
   Ran {
     out = (out.lock ().unwrap_or_else PoisonError::into_inner).clone (),
     err = (err.lock ().unwrap_or_else PoisonError::into_inner).clone (),
@@ -325,3 +484,48 @@ test "compare: the reverse is better, too few is unknown, as JSON"
 test "commands that read nothing: no answer, no scope"
   assert_eq! \-> answer (&Command::Help) (Ok (Corpus::default ())) \-> done (String::new ())
   assert_eq! \-> scope (&Command::Version) ("/h".to_string ()) \-> ("/h".to_string (), None)
+
+test "replay: the A/B of two configurations, as text"
+  r = ran (&["replay", "--suite", "/s.json", "--a", "/a.json", "--b", "/b.json", "--runs", "2", "--wait", "0"])
+  want = "vledger replay: suite s, A base (the baseline) against B cand (the candidate), on the same tasks. Per task the medians of each side's runs: tok, exact API tokens a session (input + cache read + cache creation + output); s, wall-clock seconds a session; calls, tool calls a session. band: the noise band, the widest of 10% and half of either side's range of runs; within it either way is same; fewer than 2 runs a side is unknown. ok: sessions whose check passed.\ntask      A_tok     B_tok    delta  band  verdict        A_s       B_s    delta  band  verdict  calls_A calls_B   ok_A   ok_B\nt1          100        90   -10.0%   10%  same         1.000     1.500   +50.0%   10%  worse          1       1    2/2    2/2\nt2          100        90   -10.0%   10%  same         1.000     1.500   +50.0%   10%  worse          1       1    2/2    2/2\n(all)       200       180   -10.0%   10%  same         2.000     3.000   +50.0%   10%  worse          2       2    4/4    4/4\nsuccess: A 4/4, B 4/4: same\ncost, exact: A $1.00, B $1.00\ntools A: Read 4\ntools B: Read 4\n"
+  assert_eq! \-> r.out \-> want
+  assert_eq! \-> r.code \-> Some 1
+  assert_eq! \-> r.err.lines ().count () \-> 8
+
+test "replay: as JSON, two at once, after waiting for memory"
+  r = ran_with (&["replay", "--suite", "/s.json", "--a", "/a.json", "--b", "/b.json", "--runs", "1", "--parallel", "2", "--task", "t2", "--wait", "0", "--json"]) ([1, 2].to_vec ())
+  v = (serde_json::from_str (&r.out) : Result serde_json::Value serde_json::Error).expect "json"
+  keys = ((v.as_object ().expect "object").keys ().cloned ()).collect () : Vec String
+  assert_eq! \-> keys.join "," \-> "vledger,kind,suite,a,b,band_pct,tasks,total,success,tools"
+  assert_eq! \-> (v["kind"].as_str (), v["tasks"][0]["task"].as_str (), v["total"]["ok"]["a"].as_u64 (), v["success"].as_str (), v["tools"]["b"]["Read"].as_u64 ()) \-> (Some "replay", Some "t2", Some 1, Some "same", Some 1)
+  assert_eq! \-> (v["tasks"][0]["tokens"]["verdict"].as_str (), v["tasks"][0]["tokens"]["delta_pct"].as_f64 (), v["tasks"][0]["cost_usd"]["b"].as_f64 ()) \-> (Some "unknown", Some (-10.0), Some 0.25)
+  assert! \-> r.err.contains "vledger replay: t2 A run 1: ok, 100 tok, 1.000 s, 1 calls\n" \-> "{r.err}"
+  assert_eq! \-> r.code \-> Some 0
+
+test "replay: no room, so the session is not run"
+  low = (std::iter::repeat_n 1 21).collect () : Vec u64
+  r = ran_with (&["replay", "--suite", "/s.json", "--a", "/a.json", "--b", "/b.json", "--runs", "1", "--task", "t1", "--wait", "0", "--json"]) low
+  v = (serde_json::from_str (&r.out) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> (v["total"]["ok"]["a"].as_u64 (), v["total"]["ok"]["b"].as_u64 (), v["success"].as_str ()) \-> (Some 0, Some 1, Some "better")
+  assert! \-> r.err.contains "t1 A run 1: failed, 0 tok, 0.000 s, 0 calls" \-> "{r.err}"
+  assert_eq! \-> r.code \-> Some 0
+
+test "replay: files that cannot be read or parsed, tasks that do not exist"
+  base = ["replay", "--suite", "/s.json", "--a", "/a.json", "--b", "/b.json"]
+  cases = [
+    (["--suite", "/nope.json"].to_vec (), "vledger: cannot read /nope.json", 1),
+    (["--a", "/nope.json"].to_vec (), "vledger: cannot read /nope.json", 1),
+    (["--b", "/nope.json"].to_vec (), "vledger: cannot read /nope.json", 1),
+    (["--suite", "/bad.json"].to_vec (), "vledger: /bad.json: suite: ", 1),
+    (["--a", "/bad.json"].to_vec (), "vledger: /bad.json: config: ", 1),
+    (["--b", "/bad.json"].to_vec (), "vledger: /bad.json: config: ", 1),
+    (["--task", "zz"].to_vec (), "vledger: no task named zz in /s.json", 2),
+  ]
+  mut it = cases.iter ()
+  loop
+    Some (more, why, code) = it.next () else break
+    mut args = base.to_vec ()
+    args.extend (more.iter ())
+    r = ran (&args)
+    assert! \-> r.err.starts_with why \-> "{more:?}: {r.err}"
+    assert_eq! \-> (r.out.as_str (), r.code) \-> ("", Some (*code))

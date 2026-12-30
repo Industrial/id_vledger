@@ -1,0 +1,28 @@
+{
+  "name": "docs",
+  "model": "opus",
+  "effort": "low",
+  "tasks": [
+    {
+      "id": "serde-json-order",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Look it up in the documentation of the serde_json version locked in this repo (use a documentation tool, not memory): which Cargo feature makes serde_json::Map keep insertion order? Reply with the feature name only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q preserve_order"
+    },
+    {
+      "id": "effect-recurs",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Look it up in the documentation of the id_effect version locked in this repo (use a documentation tool, not memory): what argument type does Schedule::recurs take, and what does the schedule output? Reply in one line.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q u64"
+    },
+    {
+      "id": "tokio-kill-on-drop",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Look it up in the documentation of the tokio version locked in this repo (use a documentation tool, not memory): what is the signature of tokio::process::Command::kill_on_drop? Reply with the signature only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q \"kill_on_drop\" && echo \"$r\" | grep -q bool"
+    }
+  ]
+}

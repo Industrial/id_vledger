@@ -3,7 +3,7 @@
 import crate::stats::{By, Filter}
 import crate::time::parse_ms
 
-pub const USAGE : &str = "usage: vledger report [--since DATE] [--until DATE] [--project P] [--session S] [--model M]\n                      [--tool T]... [--subagent yes|no] [--by tool|session|day|model] [--json] [--root DIR]\n       vledger compare --a FILTER --b FILTER [--tool T]... [--band PCT] [--min N] [--json] [--root DIR]\n       vledger --version | --help\n\n  Tool calls in Claude Code transcripts (DIR, default ~/.claude/projects, subagents included):\n  count, p50/p90/total of seconds and tokens. Metrics only: no message text is ever printed.\n  DATE: YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS], UTC; since is inclusive, until exclusive.\n  FILTER: key=value[,key=value...], keys since, until, project, session, model, tool (repeatable), subagent.\n  compare: B against A on medians; within PCT (default 10) percent is same, fewer than N\n  (default 10) samples a side is unknown. Exits 1 when a verdict is worse."
+pub const USAGE : &str = "usage: vledger report [--since DATE] [--until DATE] [--project P] [--session S] [--model M]\n                      [--tool T]... [--subagent yes|no] [--by tool|session|day|model] [--json] [--root DIR]\n       vledger compare --a FILTER --b FILTER [--tool T]... [--band PCT] [--min N] [--json] [--root DIR]\n       vledger replay --suite FILE --a CONFIG --b CONFIG [--runs N] [--parallel 1|2] [--band PCT] [--task ID]...\n                      [--min-free-gb N] [--wait SECS] [--work DIR] [--claude BIN] [--json]\n       vledger --version | --help\n\n  Tool calls in Claude Code transcripts (DIR, default ~/.claude/projects, subagents included):\n  count, p50/p90/total of seconds and tokens. Metrics only: no message text is ever printed.\n  DATE: YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS], UTC; since is inclusive, until exclusive.\n  FILTER: key=value[,key=value...], keys since, until, project, session, model, tool (repeatable), subagent.\n  compare: B against A on medians; within PCT (default 10) percent is same, fewer than N\n  (default 10) samples a side is unknown. Exits 1 when a verdict is worse.\n  replay: the same tasks through Claude Code under config A and config B, N (default 3) runs a side,\n  each session in a fresh worktree; exact tokens, wall-clock, tool calls and the check, per task and\n  for the suite, with a noise band from the runs. Exits 1 when B is worse on tokens, time or successes."
 
 @derive Debug Clone PartialEq Eq
 pub data Options
@@ -21,10 +21,29 @@ pub data Cohorts
   pub min  u64
   pub json bool
 
+-- `replay`: the files, how many runs a side and at once, the band floor, the
+-- memory floor (GB available before each session, asked again every `wait`
+-- seconds), where the worktrees go, which claude, which tasks.
+@derive Debug Clone PartialEq Eq
+pub data Replay
+  pub suite    String
+  pub a        String
+  pub b        String
+  pub runs     u64
+  pub parallel u64
+  pub band     u64
+  pub free     u64
+  pub wait     u64
+  pub work     (Option String)
+  pub claude   String
+  pub tasks    (Vec String)
+  pub json     bool
+
 @derive Debug Clone PartialEq Eq
 pub data Command
   = Report Options
   | Compare Cohorts
+  | Replay Replay
   | Help
   | Version
 
@@ -146,6 +165,50 @@ compare_args args =
     c.b.tools.extend (tools.iter ().cloned ())
     Ok $ Command::Compare c
 
+replay_args : &[String] -> Result Command String
+replay_args args =
+  mut r = Replay {
+    suite = String::new (),
+    a = String::new (),
+    b = String::new (),
+    runs = 3,
+    parallel = 1,
+    band = 10,
+    free = 16,
+    wait = 30,
+    work = None,
+    claude = "claude".to_string (),
+    tasks = Vec::new (),
+    json = false,
+  }
+  mut i = 0 : usize
+  loop
+    | i >= args.len () =
+      break
+    a = args[i].as_str ()
+    | a == "--json" =
+      r.json := true
+      i += 1
+    | _             =
+      v = (value_of args i a)?
+      | a == "--suite"       = r.suite := v
+      | a == "--a"           = r.a := v
+      | a == "--b"           = r.b := v
+      | a == "--runs"        = r.runs := (number a (&v))?
+      | a == "--parallel"    = r.parallel := (number a (&v))?
+      | a == "--band"        = r.band := (number a (&v))?
+      | a == "--min-free-gb" = r.free := (number a (&v))?
+      | a == "--wait"        = r.wait := (number a (&v))?
+      | a == "--work"        = r.work := Some v
+      | a == "--claude"      = r.claude := v
+      | a == "--task"        = r.tasks.push v
+      | _                    = return Err "no option named {a}"
+      i += 2
+  | r.suite.is_empty () || r.a.is_empty () || r.b.is_empty () = Err ("replay needs --suite FILE, --a CONFIG and --b CONFIG".to_string ())
+  | r.runs == 0                                                = Err ("--runs: at least 1".to_string ())
+  | r.parallel == 0 || r.parallel > 2                          = Err ("--parallel: 1 or 2 (a session holds 1.5-2 GB)".to_string ())
+  | _                                                          = Ok $ Command::Replay r
+
 -- The arguments after the program's name.
 pub parse_args : &[String] -> Result Command String
 parse_args args =
@@ -155,7 +218,8 @@ parse_args args =
   | first == "--version"                                 = Ok Command::Version
   | first == "report"                                    = report_args rest
   | first == "compare"                                   = compare_args rest
-  | first.is_empty ()                                    = Err ("report or compare?".to_string ())
+  | first == "replay"                                    = replay_args rest
+  | first.is_empty ()                                    = Err ("report, compare or replay?".to_string ())
   | _                                                    = Err "no command named {first}"
 
 @cfg test
@@ -216,6 +280,38 @@ test "compare options and filters"
     assert_eq! \-> c.b.project \-> Some ("x".to_string ())
   | _                            = panic! \-> "{r:?}"
 
+test "replay options"
+  got = parse_args (&words (&["replay", "--suite", "s.json", "--a", "a.json", "--b", "b.json", "--runs", "5", "--parallel", "2", "--band", "15", "--min-free-gb", "20", "--wait", "5", "--work", "/w", "--claude", "/bin/claude", "--task", "t1", "--task", "t2", "--json"]))
+  assert_eq! \-> got \-> Ok (Command::Replay (Replay {
+    suite = "s.json".to_string (),
+    a = "a.json".to_string (),
+    b = "b.json".to_string (),
+    runs = 5,
+    parallel = 2,
+    band = 15,
+    free = 20,
+    wait = 5,
+    work = Some ("/w".to_string ()),
+    claude = "/bin/claude".to_string (),
+    tasks = words (&["t1", "t2"]),
+    json = true,
+  }))
+  plain = parse_args (&words (&["replay", "--suite", "s", "--a", "a", "--b", "b"]))
+  | plain is Ok (Command::Replay r) = assert_eq! \-> (r.runs, r.parallel, r.band, r.free, r.wait, r.work, r.claude.as_str (), r.json) \-> (3, 1, 10, 16, 30, None, "claude", false)
+  | _                               = panic! \-> "{plain:?}"
+  cases = [
+    (["replay", "--suite", "s", "--a", "a"].to_vec (), "replay needs --suite FILE, --a CONFIG and --b CONFIG"),
+    (["replay", "--suite", "s", "--a", "a", "--b", "b", "--runs", "0"].to_vec (), "--runs: at least 1"),
+    (["replay", "--suite", "s", "--a", "a", "--b", "b", "--parallel", "3"].to_vec (), "--parallel: 1 or 2 (a session holds 1.5-2 GB)"),
+    (["replay", "--suite", "s", "--a", "a", "--b", "b", "--parallel", "0"].to_vec (), "--parallel: 1 or 2 (a session holds 1.5-2 GB)"),
+    (["replay", "--runs", "x"].to_vec (), "--runs: not a number: x"),
+    (["replay", "--loud", "x"].to_vec (), "no option named --loud"),
+  ]
+  mut it = cases.iter ()
+  loop
+    Some (args, why) = it.next () else break
+    assert_eq! \-> parse_args (&words (args)) \-> Err (why.to_string ())
+
 test "help and version"
   assert_eq! \-> parse_args (&words (&["--help"])) \-> Ok Command::Help
   assert_eq! \-> parse_args (&words (&["-h"])) \-> Ok Command::Help
@@ -225,7 +321,7 @@ test "help and version"
 test "what is refused, and why"
   cases = [
     (["frob"].to_vec (), "no command named frob"),
-    ([].to_vec (), "report or compare?"),
+    ([].to_vec (), "report, compare or replay?"),
     (["report", "--loud", "x"].to_vec (), "no option named --loud"),
     (["report", "--since"].to_vec (), "--since needs a value"),
     (["report", "--since", "yesterday"].to_vec (), "since: not a date: yesterday"),

@@ -1,0 +1,17 @@
+{
+  "name": "vweb",
+  "args": [
+    "--tools",
+    ""
+  ],
+  "mcp": {
+    "mcpServers": {
+      "vweb": {
+        "command": "vweb",
+        "args": [
+          "mcp"
+        ]
+      }
+    }
+  }
+}

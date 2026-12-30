@@ -1,0 +1,7 @@
+{
+  "name": "builtin-files",
+  "args": [
+    "--tools",
+    "Read,Edit,Write,Glob,Grep"
+  ]
+}

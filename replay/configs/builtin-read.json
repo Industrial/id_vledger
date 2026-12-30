@@ -1,0 +1,7 @@
+{
+  "name": "builtin-read",
+  "args": [
+    "--tools",
+    "Read,Glob"
+  ]
+}

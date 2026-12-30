@@ -1,0 +1,7 @@
+{
+  "name": "builtin-web",
+  "args": [
+    "--tools",
+    "WebFetch,WebSearch"
+  ]
+}

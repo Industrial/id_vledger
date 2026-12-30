@@ -7,6 +7,7 @@ import std::sync::Arc
 
 import id_effect::{Effect, HCons, HNil, Never, caps}
 
+import crate::replay::{Job, Record}
 import crate::transcript::Source
 
 -- Where text goes.
@@ -24,6 +25,12 @@ pub class Transcripts
   list : &Self -> String -> Effect (Result (Vec Source) String) Never
   read : &Self -> String -> Effect (Option String) Never
 
+-- Claude Code sessions: run one (setup, the program, the check, the cleanup),
+-- and the memory available now, in GB.
+pub class Sessions
+  run     : &Self -> Job -> Effect Record Never
+  free_gb : &Self -> Effect u64 Never
+
 @derive Clone
 pub newtype Stdout = Stdout
   pub inner (Arc (dyn Printer + Send + Sync))
@@ -40,7 +47,11 @@ pub newtype Exit = Exit
 pub newtype Store = Store
   pub inner (Arc (dyn Transcripts + Send + Sync))
 
-pub type AppEnv = caps!(Stdout, Stderr, Exit, Store)
+@derive Clone
+pub newtype Runner = Runner
+  pub inner (Arc (dyn Sessions + Send + Sync))
 
-pub env : Stdout -> Stderr -> Exit -> Store -> AppEnv
-env out err exit store = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new store) HNil)))
+pub type AppEnv = caps!(Stdout, Stderr, Exit, Store, Runner)
+
+pub env : Stdout -> Stderr -> Exit -> Store -> Runner -> AppEnv
+env out err exit store runner = HCons (Arc::new out) (HCons (Arc::new err) (HCons (Arc::new exit) (HCons (Arc::new store) (HCons (Arc::new runner) HNil))))

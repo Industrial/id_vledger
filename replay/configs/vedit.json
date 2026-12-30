@@ -1,0 +1,17 @@
+{
+  "name": "vedit",
+  "args": [
+    "--tools",
+    "Glob,Grep"
+  ],
+  "mcp": {
+    "mcpServers": {
+      "vedit": {
+        "command": "vedit",
+        "args": [
+          "mcp"
+        ]
+      }
+    }
+  }
+}

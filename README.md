@@ -18,6 +18,7 @@ vledger report --since 2026-12-16 --by day      # the last two weeks, by day
 vledger report --project dotfiles --tool Read --tool mcp__vctx__read --json
 vledger compare --a tool=Read --b tool=mcp__vctx__read
 vledger compare --a until=2026-12-01 --b since=2026-12-01 --tool Bash
+vledger replay --suite replay/suites/read.json --a replay/configs/builtin-read.json --b replay/configs/vctx-read.json
 vledger --version | --help
 ```
 
@@ -107,6 +108,81 @@ key for `session` and `day`. `delta_pct` is (B - A) / A in percent, one decimal,
 `null` when A's median is 0. `time` medians are milliseconds, `tokens` medians
 tokens. `bad_lines` counts lines that looked like a call or a response but were
 not valid JSON or had no timestamp; `unreadable` counts files that could not be read.
+
+## Replay: an A/B on the same tasks
+
+`compare` judges cohorts of real sessions, whose task mix differs. `replay` runs
+the *same* tasks through Claude Code under two configurations and compares them
+per task:
+
+```sh
+vledger replay --suite replay/suites/read.json \
+  --a replay/configs/builtin-read.json --b replay/configs/vctx-read.json [--runs 3] [--json]
+```
+
+Options: `--runs N` (default 3) runs a side per task; `--parallel 1|2` sessions
+at once (default 1; a live session holds 1.5–2 GB, so never more than 2);
+`--band PCT` (default 10) the least noise band; `--task ID` (repeatable) only
+those tasks; `--min-free-gb N` (default 16) memory available before each
+session starts, asked again every `--wait SECS` (default 30), 20 times at most,
+after which the session is not run (and fails); `--work DIR` (default
+`$TMPDIR/vledger-replay`) where clones and worktrees go; `--claude BIN`.
+
+A **suite** (JSON) is `{"name", "model", "effort"?, "tasks": [{"id", "repo",
+"commit", "prompt", "check"}]}`. Each session runs in a fresh `git worktree` of
+`repo` at `commit` (a clone is kept under `DIR/repos`); `check` is an `sh`
+command run in the worktree afterwards, with `$VLEDGER_STREAM` naming the
+session's stream (`DIR/runs/<task>-<a|b><n>.jsonl`, kept, stderr beside it as
+`.err`), and exits 0 when the task was done (a read task greps the final answer
+with `jq -r 'select(.type=="result")|.result'`; an edit task inspects the tree).
+
+A **config** (JSON) is `{"name", "args"?: [...], "mcp"?: {...}, "settings"?:
+{...}}`: extra `claude` arguments (`--tools`, `--disallowedTools`, …), an MCP
+configuration and a settings fragment. A session is
+
+```text
+claude -p PROMPT --output-format stream-json --verbose --no-session-persistence
+  --setting-sources project --strict-mcp-config --mcp-config MCP
+  --permission-mode bypassPermissions --model MODEL [--effort E] [--settings S] ARGS...
+```
+
+so the user's settings, hooks, CLAUDE.md and MCP servers stay out and the two
+sides differ only by their configs (managed settings, which no flag drops,
+apply to both alike). Sessions are not saved to `~/.claude/projects`, so they
+never enter `report` or `compare`. Runs alternate which side goes first.
+
+Per session: **tokens**, exact, from the session's own `result` line (input +
+cache read + cache creation + output, summed over every model in
+`modelUsage`); **cost** (`total_cost_usd`); **wall-clock** from start to exit;
+**tool calls**, from the stream (each line stamped as it arrives) read by the
+transcript parser above; **ok**: the session ended in success and the check
+passed.
+
+Per task, the medians of each side's runs. The **noise band** is the widest of
+`--band` and half of either side's range of runs as a percentage of its median;
+B within it either way is `same`, lower `better`, higher `worse`, fewer than two
+runs a side `unknown`. For the suite: the sums of the task medians, against the
+tasks' bands averaged with A's medians as weights; `unknown` when any task is.
+Successes are compared as counts. Exit 1 when B is worse for the suite on
+tokens, time or successes.
+
+`--json` (version 1):
+
+```text
+{"vledger":1, "kind":"replay", "suite":"…", "a":"…", "b":"…", "band_pct":N,
+ "tasks":[Row], "total":Row, "success":"better|same|worse", "tools":{"a":{TOOL:N}, "b":{TOOL:N}}}
+Row:     {"task", "tokens":Measure, "time":Measure, "calls":{"a","b"}, "ok":{"a","b"},
+          "runs":{"a","b"}, "cost_usd":{"a","b"}}
+Measure: {"a":median, "b":median, "delta_pct":N|null, "band_pct":N, "verdict":"…"}
+```
+
+`replay/` holds a starter set: suites `read` (6 tasks), `edit` (4), `docs` (3)
+and `web` (3) on public repositories at pinned commits, and configs for the
+take-overs, each pair with only the tools the question needs: `builtin-read`
+(Read, Glob) against `vctx-read` (Glob, vctx read) on the read suite;
+`builtin-files` (Read, Edit, Write, Glob, Grep) against `vedit` (Glob, Grep,
+vedit) on the edit suite, `context7` against `vdocs`, `builtin-web` against `vweb`. The candidate
+binaries (`vctx`, `vedit`, `vdocs`, `vweb`, `context7-mcp`) are found on `PATH`.
 
 With Nix: `nix run github:Industrial/id_vledger`. With cargo: `cargo install id_vledger`.
 
