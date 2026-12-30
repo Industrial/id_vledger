@@ -1,0 +1,28 @@
+{
+  "name": "web",
+  "model": "opus",
+  "effort": "low",
+  "tasks": [
+    {
+      "id": "fetch-cargo-version",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Fetch https://raw.githubusercontent.com/Industrial/id_vctx/51aa7ea0d118cc548d1a52730e40831fbc8719f9/Cargo.toml from the web and tell me the package version it declares. Reply with the version only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q 0.2.0"
+    },
+    {
+      "id": "fetch-rfc-title",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Fetch https://www.rfc-editor.org/rfc/rfc9110.txt from the web and tell me the document title on its first page. Reply with the title only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qi \"HTTP Semantics\""
+    },
+    {
+      "id": "search-id-effect",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Search the web for the id_effect crate on crates.io and tell me the URL of its source repository. Reply with the URL only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -qi \"github.com/Industrial/id_effect\""
+    }
+  ]
+}

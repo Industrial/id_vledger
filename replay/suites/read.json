@@ -1,0 +1,49 @@
+{
+  "name": "read",
+  "model": "opus",
+  "effort": "low",
+  "tasks": [
+    {
+      "id": "jobs-timeouts",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "In src/jobs.vlt, what are the default and the maximum job timeout, in seconds? Read the file. Reply with the two numbers only, separated by a space.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q 120 && echo \"$r\" | grep -q 600"
+    },
+    {
+      "id": "dedup-min-bytes",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "Read src/dedup.vlt. What is the value of MIN_BYTES and what does it decide? One sentence, with the number.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q 400"
+    },
+    {
+      "id": "mcp-protocol",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "Which MCP protocol version does the vctx MCP server announce? Find it in the source under src/ and read it. Reply with the version string only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q 2025-06-18"
+    },
+    {
+      "id": "map-ranking",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "Read src/map.vlt. What damping factor and how many rounds does the ranking use? Reply exactly as damping=X rounds=Y.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q \"damping=0.85\" && echo \"$r\" | grep -q \"rounds=40\""
+    },
+    {
+      "id": "readers-list",
+      "repo": "https://github.com/Industrial/id_vrun.git",
+      "commit": "201b3a6d8c26226e850bb5c764ebd6af4cc6432a",
+      "prompt": "Which file under src/ defines the list of shell commands vrun treats as readers (cat, head, tail, ...), and how many commands are in that list? Read it. Reply as PATH N.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q src/command.vlt && echo \"$r\" | grep -qw 16"
+    },
+    {
+      "id": "walk-max-file",
+      "repo": "https://github.com/Industrial/id_vctx.git",
+      "commit": "51aa7ea0d118cc548d1a52730e40831fbc8719f9",
+      "prompt": "Where is MAX_FILE_BYTES defined, and what is it in MiB? Read the definition. Reply as PATH N.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q src/walk.vlt && echo \"$r\" | grep -qw 4"
+    }
+  ]
+}
