@@ -61,12 +61,12 @@ test "replay: the starter suites and configs parse; a missing suite exits 1"
   missing = run (&["replay", "--suite", "/nonexistent/s.json", "--a", "x", "--b", "y"])
   assert_eq! \-> missing.status.code () \-> Some 1
   assert_eq! \-> err (&missing) \-> "vledger: cannot read /nonexistent/s.json\n"
-  mut suites = ["read", "edit", "docs", "web"].iter ()
+  mut suites = ["read", "edit", "docs", "web", "shell"].iter ()
   loop
     Some s = suites.next () else break
     text = (std::fs::read_to_string (format! \-> "{DIR}/replay/suites/{s}.json")).expect "a suite"
     assert! \-> (id_vledger::replay::parse_suite (&text)).is_ok () \-> "{s}"
-  mut configs = ["builtin-read", "builtin-files", "vctx-read", "vedit", "context7", "vdocs", "builtin-web", "vweb"].iter ()
+  mut configs = ["builtin-read", "builtin-files", "vctx-read", "vedit", "context7", "vdocs", "builtin-web", "vweb", "builtin-bash", "vrun"].iter ()
   loop
     Some c = configs.next () else break
     text = (std::fs::read_to_string (format! \-> "{DIR}/replay/configs/{c}.json")).expect "a config"

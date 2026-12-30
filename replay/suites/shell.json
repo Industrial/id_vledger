@@ -1,0 +1,56 @@
+{
+  "name": "shell",
+  "model": "opus",
+  "effort": "low",
+  "tasks": [
+    {
+      "id": "fix-failing-test",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "This is a small Rust crate. Run its tests with `cargo test --offline`. One test fails: fix the code (not the test) so that every test passes, and confirm by running the tests again.",
+      "check": "cargo test --offline -q >/dev/null 2>&1 && grep -qF 'assert_eq!(mean(&[1, 2]), 1.5);' src/lib.rs && test \"$(git diff --name-only)\" = src/lib.rs"
+    },
+    {
+      "id": "git-bob-commits",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "Using git, how many commits in this repository were authored by Bob Builder? Reply with the number only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); test \"$(echo \"$r\" | tr -dc 0-9)\" = 2"
+    },
+    {
+      "id": "git-mean-commit",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "Using git, identify the commit that introduced the function `mean`. Reply with its subject line only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q \"feat: mean of a slice\""
+    },
+    {
+      "id": "largest-file",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "Which is the largest file tracked in this repository, and how big is it in bytes? Use the shell. Reply as PATH BYTES.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q data/blob.txt && echo \"$r\" | grep -q 3000000"
+    },
+    {
+      "id": "background-checksum",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "Start `sh scripts/slow.sh` in the background (it takes about 20 seconds). While it runs, count the lines of data/numbers.txt. Then wait for the job to end and read the checksum it printed. Reply as CHECKSUM LINES.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q 7c3e91 && echo \"$r\" | grep -qw 2000"
+    },
+    {
+      "id": "todo-count",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "How many lines in the files tracked by git contain the word TODO? Use the shell. Reply with the number only.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); test \"$(echo \"$r\" | tr -dc 0-9)\" = 2"
+    },
+    {
+      "id": "tag-files",
+      "repo": "replay/fixtures/shellwork.git",
+      "commit": "eb0ea14de3ed893eef4a9496d24ad3c23a70612d",
+      "prompt": "Using git: which files did the commit tagged v0.2 change, and how many lines did it add in total? Reply as FILE, FILE; N.",
+      "check": "r=$(jq -r 'select(.type==\"result\")|.result' \"$VLEDGER_STREAM\"); echo \"$r\" | grep -q data/blob.txt && echo \"$r\" | grep -q data/numbers.txt && echo \"$r\" | grep -qw 2001"
+    }
+  ]
+}
