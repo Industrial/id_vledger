@@ -1,0 +1,17 @@
+{
+  "name": "vrun",
+  "args": [
+    "--tools",
+    ""
+  ],
+  "mcp": {
+    "mcpServers": {
+      "vrun": {
+        "command": "vrun",
+        "args": [
+          "mcp"
+        ]
+      }
+    }
+  }
+}

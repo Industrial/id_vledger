@@ -176,13 +176,21 @@ Row:     {"task", "tokens":Measure, "time":Measure, "calls":{"a","b"}, "ok":{"a"
 Measure: {"a":median, "b":median, "delta_pct":N|null, "band_pct":N, "verdict":"…"}
 ```
 
-`replay/` holds a starter set: suites `read` (6 tasks), `edit` (4), `docs` (3)
-and `web` (3) on public repositories at pinned commits, and configs for the
+`replay/` holds a starter set: suites `read` (6 tasks), `edit` (6), `docs` (3)
+and `web` (7: fetches, and searches with no URL given) on public repositories
+at pinned commits, and `shell` (7) on a local fixture; and configs for the
 take-overs, each pair with only the tools the question needs: `builtin-read`
 (Read, Glob) against `vctx-read` (Glob, vctx read) on the read suite;
 `builtin-files` (Read, Edit, Write, Glob, Grep) against `vedit` (Glob, Grep,
-vedit) on the edit suite, `context7` against `vdocs`, `builtin-web` against `vweb`. The candidate
-binaries (`vctx`, `vedit`, `vdocs`, `vweb`, `context7-mcp`) are found on `PATH`.
+vedit) on the edit suite; `context7` against `vdocs`; `builtin-web` against
+`vweb`; `builtin-bash` (Bash) against `vrun` (vrun's MCP tools, no Bash) on the
+shell suite. The candidate binaries (`vctx`, `vedit`, `vdocs`, `vweb`, `vrun`,
+`context7-mcp`) are found on `PATH`.
+
+The `shell` suite's repository is `replay/fixtures/shellwork.git`, relative to
+where `vledger` runs: build it first with `bash replay/fixtures/shellwork.sh`
+(the same commit hashes on every machine) and run from the repository root.
+Its `fix-failing-test` task builds and tests a dependency-free crate.
 
 With Nix: `nix run github:Industrial/id_vledger`. With cargo: `cargo install id_vledger`.
 
