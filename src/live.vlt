@@ -232,7 +232,7 @@ start =
   root    = default_root ((std::env::var "CLAUDE_CONFIG_DIR").ok ()) ((std::env::var "HOME").ok ())
   work    = default_work ((std::env::var "TMPDIR").ok ())
   workers = ((std::thread::available_parallelism ()).map (\n -> n.get ())).unwrap_or 4
-  _ran    = ((program (args.collect ()) root work workers).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  _ran    = ((program (args.collect ()) root work (now_ms ().to_string ()) workers).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
 test "the live capabilities print and keep the status"

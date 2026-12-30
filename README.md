@@ -132,7 +132,7 @@ A **suite** (JSON) is `{"name", "model", "effort"?, "tasks": [{"id", "repo",
 "commit", "prompt", "check"}]}`. Each session runs in a fresh `git worktree` of
 `repo` at `commit` (a clone is kept under `DIR/repos`); `check` is an `sh`
 command run in the worktree afterwards, with `$VLEDGER_STREAM` naming the
-session's stream (`DIR/runs/<task>-<a|b><n>.jsonl`, kept, stderr beside it as
+session's stream (`DIR/runs/<tag>/<task>-<a|b><n>.jsonl`, the tag being when the replay started, kept, stderr beside it as
 `.err`), and exits 0 when the task was done (a read task greps the final answer
 with `jq -r 'select(.type=="result")|.result'`; an edit task inspects the tree).
 
