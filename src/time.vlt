@@ -94,6 +94,17 @@ day_of ms =
   (y, m, d) = civil_from_days $ ms.div_euclid 86400000
   format! \-> "{y:04}-{m:02}-{d:02}"
 
+-- A time as a transcript timestamp, `2026-12-30T08:15:02.123Z`.
+pub stamp : i64 -> String
+stamp ms =
+  rest = ms.rem_euclid 86400000
+  h    = rest / 3600000
+  mi   = rest / 60000 % 60
+  s    = rest / 1000 % 60
+  f    = rest % 1000
+  day  = day_of ms
+  format! \-> "{day}T{h:02}:{mi:02}:{s:02}.{f:03}Z"
+
 test "dates and times to milliseconds"
   assert_eq! \-> parse_ms "1970-01-01" \-> Some 0
   assert_eq! \-> parse_ms "1970-01-02T00:00:00.001Z" \-> Some 86400001
@@ -120,4 +131,6 @@ test "days round-trip and print as UTC dates"
     d += 37
   assert_eq! \-> day_of 1798618502123 \-> "2026-12-30"
   assert_eq! \-> day_of 0 \-> "1970-01-01"
+  assert_eq! \-> stamp 1798618502123 \-> "2026-12-30T08:15:02.123Z"
+  assert_eq! \-> parse_ms (&stamp 86400001) \-> Some 86400001
   assert_eq! \-> day_of $ days_from_civil 2000 3 1 * 86400000 \-> "2000-03-01"
