@@ -6,17 +6,18 @@
 -- real machine (a scratch directory); the program is tested on in-memory
 -- capabilities in `app.vlt`.
 
-import std::io::Write
+import std::io::{BufRead, BufReader, Write}
 import std::path::Path
-import std::process::ExitCode
+import std::process::{Command, ExitCode, Stdio}
 import std::sync::Arc
 import std::sync::atomic::{AtomicU8, Ordering}
-import std::time::UNIX_EPOCH
+import std::time::{Instant, SystemTime, UNIX_EPOCH}
 
 import id_effect::{Effect, Layer, Never, sync}
 
 import crate::app::program
-import crate::ports::{AppEnv, Exit, Exiting, Printer, Stderr, Stdout, Store, Transcripts, env}
+import crate::ports::{AppEnv, Exit, Exiting, Printer, Runner, Sessions, Stderr, Stdout, Store, Transcripts, env}
+import crate::replay::{Job, Record}
 import crate::transcript::Source
 
 -- A program that dies (a panic) never sets a status: it exits with this.
@@ -121,7 +122,101 @@ layer code = Layer::succeed $ env (Stdout {
   }),
 }) (Store {
   inner = Arc::new Disk,
+}) (Runner {
+  inner = Arc::new Claude,
 })
+
+-- Where replay's worktrees go unless --work says: $TMPDIR/vledger-replay, else /tmp/vledger-replay.
+pub default_work : Option String -> String
+default_work tmp =
+  | tmp.as_ref ().is_some_and (\t -> !t.is_empty ()) = "{tmp.unwrap_or_default ()}/vledger-replay"
+  | _                                               = "/tmp/vledger-replay".to_string ()
+
+-- Claude Code sessions, as processes: sh for the setup, the check and the
+-- cleanup; the session's program with its stdout read line by line.
+data Claude = Claude
+
+instance Sessions Claude
+  run : &Self -> Job -> Effect Record Never
+  run it job = sync $ move \-> session (&job)
+  free_gb : &Self -> Effect u64 Never
+  free_gb it = sync $ move \-> available_gb (&((std::fs::read_to_string "/proc/meminfo").unwrap_or_default ()))
+
+-- MemAvailable of /proc/meminfo in whole GiB, as `free -g` shows it (0 when it is not there).
+pub available_gb : &str -> u64
+available_gb text =
+  line = (text.lines ().find (\l -> l.starts_with "MemAvailable:")).unwrap_or ""
+  kb   = ((line.split_whitespace ().nth 1).and_then (\n -> (n.parse () : Result u64 std::num::ParseIntError).ok ())).unwrap_or 0
+  kb / 1048576
+
+now_ms : i64
+now_ms = ((SystemTime::now ().duration_since UNIX_EPOCH).map (\d -> (i64::try_from (d.as_millis ())).unwrap_or i64::MAX)).unwrap_or 0
+
+-- An sh script, in `dir`, with $VLEDGER_STREAM set to `stream`: whether it exited 0.
+shell : &str -> &str -> &str -> bool
+shell script dir stream =
+  mut cmd = Command::new "sh"
+  cmd.arg "-c"
+  cmd.arg script
+  cmd.current_dir dir
+  cmd.env "VLEDGER_STREAM" stream
+  cmd.stdin (Stdio::null ())
+  cmd.stdout (Stdio::null ())
+  cmd.stderr (Stdio::null ())
+  ((cmd.status ()).map (\s -> s.success ())).unwrap_or false
+
+-- The program's stdout lines, each with the time it arrived, and what went
+-- wrong (it could not start, or it exited with a failure). Its stderr goes to
+-- DIR.err.
+streamed : &[String] -> &str -> (Vec (i64, String), Option String)
+streamed argv dir =
+  mut cmd = Command::new (&argv[0])
+  cmd.args (&argv[1..argv.len ()])
+  cmd.current_dir dir
+  cmd.stdin (Stdio::null ())
+  cmd.stdout (Stdio::piped ())
+  cmd.stderr (((std::fs::File::create (&"{dir}.err")).map Stdio::from).unwrap_or_else (\_ -> Stdio::null ()))
+  spawned = cmd.spawn ()
+  | spawned is Err e    = (Vec::new (), Some "cannot start {argv[0]}: {e}")
+  | spawned is Ok child =
+    mut child = child
+    mut out = Vec::new () : Vec (i64, String)
+    mut lines = (child.stdout.take ()).map (\p -> (BufReader::new p).lines ())
+    loop
+      Some (Ok line) = (lines.as_mut ()).and_then (\l -> l.next ()) else break
+      out.push (now_ms (), line)
+    status = child.wait ()
+    error =
+      | (status.as_ref ()).is_ok_and (\s -> s.success ()) = None
+      | _                                                = Some "{argv[0]} failed: {status:?}"
+    (out, error)
+
+-- One session: the setup; the program in the worktree, timed, its stream
+-- kept as DIR.jsonl for the check (and for a person); the check; the cleanup.
+session : &Job -> Record
+session job =
+  | !(shell (&job.setup) "." "") =
+    Record {
+      lines = Vec::new (),
+      wall_ms = 0,
+      checked = false,
+      error = Some "setup failed for {job.dir}",
+    }
+  | _                            =
+    began          = Instant::now ()
+    (lines, error) = streamed (&job.argv) (&job.dir)
+    wall_ms        = (u64::try_from (began.elapsed ().as_millis ())).unwrap_or u64::MAX
+    log            = "{job.dir}.jsonl"
+    text           = (lines.iter ().map (\l -> "{l.1}\n")).collect () : String
+    (std::fs::write (&log) text).ok ()
+    checked = shell (&job.check) (&job.dir) (&log)
+    _gone   = shell (&job.cleanup) "." ""
+    Record {
+      lines,
+      wall_ms,
+      checked,
+      error,
+    }
 
 -- Where Claude Code keeps transcripts: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects.
 pub default_root : Option String -> Option String -> String
@@ -135,8 +230,9 @@ start =
   code    = Arc::new $ AtomicU8::new DIED
   args    = ((std::env::args_os ()).skip 1).map (\a -> a.to_string_lossy ().into_owned ())
   root    = default_root ((std::env::var "CLAUDE_CONFIG_DIR").ok ()) ((std::env::var "HOME").ok ())
+  work    = default_work ((std::env::var "TMPDIR").ok ())
   workers = ((std::thread::available_parallelism ()).map (\n -> n.get ())).unwrap_or 4
-  _ran    = ((program (args.collect ()) root workers).provide_layer (layer (Arc::clone $ &code))).block_on ()
+  _ran    = ((program (args.collect ()) root work workers).provide_layer (layer (Arc::clone $ &code))).block_on ()
   ExitCode::from $ code.load Ordering::SeqCst
 
 test "the live capabilities print and keep the status"
@@ -177,6 +273,60 @@ test "the disk lists projects and subagents, sorted, and reads files"
   assert! \-> matches!(bad, id_effect::Exit::Success(Err(_)))
   assert_eq! \-> modified_ms (&root.join "nothing") \-> 0
   (std::fs::remove_dir_all (&root)).ok ()
+
+@cfg test
+job_in : &str -> &str -> Vec String -> Job
+job_in dir setup argv = Job {
+  task = "t".to_string (),
+  candidate = false,
+  run = 1,
+  dir = dir.to_string (),
+  setup = setup.to_string (),
+  argv,
+  check = "test \"$(wc -l < \"$VLEDGER_STREAM\")\" -eq 2 && test -f here".to_string (),
+  cleanup = "rm -rf '{dir}'",
+}
+
+@cfg test
+ran_job : Job -> Record
+ran_job job =
+  got = (Claude.run job).block_on ()
+  | got is id_effect::Exit::Success r = r
+  | _                                 = panic! \-> "{got:?}"
+
+test "a session: setup, the program's lines stamped as they come, the check, the cleanup"
+  root = (std::env::temp_dir ()).join "vledger-session-{std::process::id ()}"
+  (std::fs::remove_dir_all (&root)).ok ()
+  dir   = (root.join "wt").to_string_lossy ().into_owned ()
+  words = ["sh", "-c", "echo '{{\"a\":1}}'; echo two; echo oops >&2; touch here"]
+  argv  = (words.iter ().map (\w -> w.to_string ())).collect () : Vec String
+  before = now_ms ()
+  r = ran_job (job_in (&dir) (&"mkdir -p '{dir}'") (argv.clone ()))
+  texts = (r.lines.iter ().map (\l -> l.1.as_str ())).collect () : Vec (&str)
+  assert_eq! \-> texts \-> ["{{\"a\":1}}", "two"].to_vec ()
+  assert! \-> r.lines.iter ().all (\l -> l.0 >= before)
+  assert_eq! \-> (r.checked, r.error.clone ()) \-> (true, None)
+  assert! \-> !(Path::new (&dir)).exists ()
+  assert_eq! \-> (std::fs::read_to_string (&"{dir}.err")).ok () \-> Some ("oops\n".to_string ())
+  no_setup = ran_job (job_in (&dir) "exit 3" (argv.clone ()))
+  assert_eq! \-> (no_setup.lines.len (), no_setup.error.clone ()) \-> (0, Some (format! \-> "setup failed for {dir}"))
+  missing = ran_job (job_in (&dir) (&"mkdir -p '{dir}'") (["/nonexistent/claude".to_string ()].to_vec ()))
+  assert! \-> (missing.error.clone ()).is_some_and (\e -> e.starts_with "cannot start /nonexistent/claude") \-> "{missing:?}"
+  assert! \-> !missing.checked
+  failing = ran_job (job_in (&dir) (&"mkdir -p '{dir}'") (["false".to_string ()].to_vec ()))
+  assert! \-> (failing.error.clone ()).is_some_and (\e -> e.starts_with "false failed: ") \-> "{failing:?}"
+  (std::fs::remove_dir_all (&root)).ok ()
+
+test "memory available, from /proc/meminfo"
+  assert_eq! \-> available_gb "MemTotal:  1 kB\nMemAvailable:   33554432 kB\n" \-> 32
+  assert_eq! \-> available_gb "" \-> 0
+  free = (Claude.free_gb ()).block_on ()
+  assert! \-> matches!(free, id_effect::Exit::Success(_))
+
+test "the default work directory"
+  assert_eq! \-> default_work (Some ("/t".to_string ())) \-> "/t/vledger-replay"
+  assert_eq! \-> default_work (Some (String::new ())) \-> "/tmp/vledger-replay"
+  assert_eq! \-> default_work None \-> "/tmp/vledger-replay"
 
 test "the default root"
   assert_eq! \-> default_root (Some ("/c".to_string ())) (Some ("/h".to_string ())) \-> "/c/projects"

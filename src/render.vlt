@@ -3,6 +3,7 @@
 
 import serde_json::{Map, Value}
 
+import crate::replay::{Job, Measure, Row, Score, Table}
 import crate::stats::{Comparison, Dist, Report, Side, Summary, by_name, verdict_name}
 import crate::time::day_of
 import crate::transcript::Usage
@@ -158,8 +159,91 @@ compare_text c =
   out.push_str (&"{left "seconds" 7}{right (&secs s.a) 13}{right (&secs s.b) 13}{right (&signed s.delta) 10}  {verdict_name s.verdict}\n")
   out
 
+measure_json : &Measure -> Value
+measure_json m = object_of $ [pair "a" (Value::from m.a), pair "b" (Value::from m.b), pair "delta_pct" (m.delta.map_or Value::Null pct), pair "band_pct" (Value::from m.band), pair "verdict" (Value::from (verdict_name m.verdict))].to_vec ()
+
+sides_json : Value -> Value -> Value
+sides_json a b = object_of $ [pair "a" a, pair "b" b].to_vec ()
+
+row_json : &Row -> Value
+row_json r = object_of $ [
+  pair "task" (Value::from (r.task.clone ())),
+  pair "tokens" (measure_json (&r.tokens)),
+  pair "time" (measure_json (&r.time)),
+  pair "calls" (sides_json (Value::from r.calls.0) (Value::from r.calls.1)),
+  pair "ok" (sides_json (Value::from r.ok.0) (Value::from r.ok.1)),
+  pair "runs" (sides_json (Value::from r.runs.0) (Value::from r.runs.1)),
+  pair "cost_usd" (sides_json (Value::from r.cost.0) (Value::from r.cost.1)),
+].to_vec ()
+
+tools_json : &[(String, u64)] -> Value
+tools_json tools = object_of $ (tools.iter ().map (\t -> (t.0.clone (), Value::from t.1))).collect ()
+
+pub replay_json : &Table -> String
+replay_json t =
+  body = [
+    pair "vledger" (Value::from 1),
+    pair "kind" (Value::from "replay"),
+    pair "suite" (Value::from (t.suite.clone ())),
+    pair "a" (Value::from (t.a.clone ())),
+    pair "b" (Value::from (t.b.clone ())),
+    pair "band_pct" (Value::from t.band),
+    pair "tasks" (Value::Array ((t.rows.iter ().map row_json).collect ())),
+    pair "total" (row_json (&t.total)),
+    pair "success" (Value::from (verdict_name t.success)),
+    pair "tools" (sides_json (tools_json (&t.tools.0)) (tools_json (&t.tools.1))),
+  ].to_vec ()
+  "{object_of body}\n"
+
+-- One measure's columns, its medians already as text.
+measured : String -> String -> &Measure -> String
+measured a b m = [right (&a) 10, right (&b) 10, right (&signed m.delta) 9, right (&"{m.band}%") 6, "  ".to_string (), left (verdict_name m.verdict) 8].concat ()
+
+replay_row : &Row -> usize -> String
+replay_row r width =
+  ok_a = "{r.ok.0}/{r.runs.0}"
+  ok_b = "{r.ok.1}/{r.runs.1}"
+  [left (&r.task) width, measured (r.tokens.a.to_string ()) (r.tokens.b.to_string ()) (&r.tokens), measured (secs r.time.a) (secs r.time.b) (&r.time), num r.calls.0 8, num r.calls.1 8, right (&ok_a) 7, right (&ok_b) 7, "\n".to_string ()].concat ()
+
+tools_text : &[(String, u64)] -> String
+tools_text tools =
+  | tools.is_empty () = "none".to_string ()
+  | _                 = ((tools.iter ().map (\t -> "{t.0} {t.1}")).collect () : Vec String).join ", "
+
+dollars : f64 -> String
+dollars usd = format! \-> "{usd:.2}"
+
+pub replay_text : &Table -> String
+replay_text t =
+  longest = ((t.rows.iter ().map (\r -> r.task.chars ().count ())).max ()).unwrap_or 0
+  width   = longest.max 5
+  heads   = [left "task" width, right "A_tok" 10, right "B_tok" 10, right "delta" 9, right "band" 6, "  ".to_string (), left "verdict" 8, right "A_s" 10, right "B_s" 10, right "delta" 9, right "band" 6, "  ".to_string (), left "verdict" 8, right "calls_A" 8, right "calls_B" 8, right "ok_A" 7, right "ok_B" 7].concat ()
+  mut out = "vledger replay: suite {t.suite}, A {t.a} (the baseline) against B {t.b} (the candidate), on the same tasks. Per task the medians of each side's runs: tok, exact API tokens a session (input + cache read + cache creation + output); s, wall-clock seconds a session; calls, tool calls a session. band: the noise band, the widest of {t.band}% and half of either side's range of runs; within it either way is same; fewer than 2 runs a side is unknown. ok: sessions whose check passed.\n"
+  out.push_str (&"{heads}\n")
+  mut it = t.rows.iter ()
+  loop
+    Some r = it.next () else break
+    out.push_str (&replay_row r width)
+  out.push_str (&replay_row (&t.total) width)
+  out.push_str (&"success: A {t.total.ok.0}/{t.total.runs.0}, B {t.total.ok.1}/{t.total.runs.1}: {verdict_name t.success}\n")
+  out.push_str (&"cost, exact: A ${dollars t.total.cost.0}, B ${dollars t.total.cost.1}\n")
+  out.push_str (&"tools A: {tools_text (&t.tools.0)}\ntools B: {tools_text (&t.tools.1)}\n")
+  out
+
+-- One finished session, for stderr while a replay runs.
+pub progress : &Job -> &Score -> String
+progress job s =
+  side =
+    | job.candidate = "B"
+    | _             = "A"
+  outcome =
+    | s.ok = "ok"
+    | _    = "failed"
+  "vledger replay: {job.task} {side} run {job.run}: {outcome}, {s.tokens} tok, {secs s.ms} s, {s.calls} calls\n"
+
 test "numbers as text"
   assert_eq! \-> ([secs 0, secs 7, secs 45, secs 1234, secs 61000].to_vec ()) \-> ["0.000", "0.007", "0.045", "1.234", "61.000"].to_vec ()
   assert_eq! \-> ([signed (Some 125), signed (Some (-5)), signed (Some 0), signed None].to_vec ()) \-> ["+12.5%", "-0.5%", "+0.0%", "n/a"].to_vec ()
   assert_eq! \-> (left "ab" 4, right "ab" 4, left "abcde" 2) \-> ("ab  ".to_string (), "  ab".to_string (), "abcde".to_string ())
   assert_eq! \-> pct (-125) \-> Value::from (-12.5)
+  assert_eq! \-> (tools_text (&[]), tools_text (&[("Read".to_string (), 2), ("Bash".to_string (), 1)])) \-> ("none".to_string (), "Read 2, Bash 1".to_string ())
