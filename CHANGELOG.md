@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+### Fixes and other changes
+
+- chore(deps): bump 2 dependencies to their latest releases (#10) (2d4c6de)
+
 ## 0.2.1
 
 ### Fixes and other changes
