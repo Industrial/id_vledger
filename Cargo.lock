@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "id_vledger"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "id_effect",
  "serde_json",
