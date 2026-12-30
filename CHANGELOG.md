@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+### Fixes and other changes
+
+- fix(replay): no prompt cache carried between replays or directories (#7) (de8e5ce)
+
 ## 0.2.0
 
 ### Features
